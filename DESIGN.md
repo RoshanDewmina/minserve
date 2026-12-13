@@ -4,7 +4,7 @@ A small LLM inference server, written from scratch in Python/PyTorch, with a pag
 continuous batching, measured against vLLM on one GPU. The goal is not to beat vLLM. The goal is to
 build each piece vLLM is built from, measure what each piece buys, and be able to explain every line.
 
-Status (2026-12-13): M0, M1, M2 done and tested on CPU (21 tests). M3 onward not started.
+Status (2026-12-13): M0 to M3 done and tested on CPU (30 tests). M4 onward needs a GPU.
 
 ## 1. Architecture
 
@@ -58,6 +58,8 @@ stateDiagram-v2
 | `paged.py` | M1 | 80 | block pool tensors, slot mapping, gather-based paged attention |
 | `scheduler.py` | M2 | 120 | continuous batching, token budget, preemption by recompute |
 | `engine.py` | M2 | 134 | step loop, flattened batch, per-step stats |
+| `server.py` | M3 | 246 | FastAPI app, engine loop in a worker thread, SSE streaming, abort on disconnect |
+| `bench/load.py`, `bench/metrics.py` | M3 | 189 | open-loop Poisson load generator, TTFT/TPOT/ITL/goodput |
 | `quant.py` | kernel | 96 | 4-bit reference format, `QuantLinear` |
 
 Models supported: Llama-architecture models with plain RoPE (SmolLM2, TinyLlama) and Qwen2/Qwen2.5.
@@ -101,12 +103,17 @@ Explain this:
 - [ ] Why `max_num_batched_tokens` exists (step latency for everyone already decoding, activation memory).
 - [ ] Why the tests compare batched outputs to one-at-a-time outputs, and why the test models use larger init.
 
-### M3: OpenAI-compatible server + load generator (next)
+### M3: OpenAI-compatible server + load generator (done)
 - `server.py`: `POST /v1/completions` with `stream: true` (server-sent events). An asyncio loop runs `engine.step()` in a background task and pushes each token to its request's queue.
 - `bench/load.py`: one client for both engines. Poisson arrivals at a set request rate (or a fixed concurrency), prompts from a fixed seed dataset, `ignore_eos` so every request produces exactly its `max_tokens`. Records per-request arrival, every token timestamp, end.
 - Same client against `vllm serve` gives an apples-to-apples comparison.
 
-Explain this: SSE streaming, why the engine loop must not block the event loop, open-loop vs closed-loop load (Poisson rate vs fixed concurrency) and why open-loop shows queueing collapse.
+Explain this:
+- [ ] Why `engine.step()` runs in a worker thread and why only the engine-loop coroutine touches the engine (the inbox pattern in `AsyncEngine`).
+- [ ] Server-sent events: what one chunk looks like, and why a request is aborted when the client disconnects.
+- [ ] Why streaming text is decoded from the whole output each time instead of token by token (multi-token characters, U+FFFD).
+- [ ] Open-loop vs closed-loop load, and why only open-loop shows the point where queueing makes TTFT explode.
+- [ ] TTFT, TPOT, ITL, goodput: compute each by hand from a list of timestamps (`test_metrics_by_hand`).
 
 ### M4: make it fast enough to be worth measuring (GPU)
 The CPU reference path would lose to vLLM by 100x for reasons unrelated to the ideas. Swap in, one at a time, measuring each:

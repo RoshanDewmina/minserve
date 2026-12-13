@@ -18,4 +18,5 @@ whenever you are not running something; billing runs while it is up.
 ## Things to verify on the first run (not yet checked)
 - vLLM's current Python API for `LLM(...)`, `TokensPrompt` and `enforce_eager` (bench/offline.py uses them).
 - vLLM and our package can share one torch install; if not, use two venvs.
+- `vllm serve` flags used in setup.sh (`--no-enable-prefix-caching`, `--max-num-batched-tokens`) and that it accepts token-id prompts and `ignore_eos` on /v1/completions.
 - Model download from Hugging Face works on the pod (no token needed for Qwen2.5).

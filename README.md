@@ -14,8 +14,8 @@ Design, milestones and the "explain this" checklists: [DESIGN.md](DESIGN.md).
 | M0 naive engine, matches HF generate | done, CPU-tested |
 | M1 paged KV cache | done, CPU-tested |
 | M2 continuous batching + preemption | done, CPU-tested |
-| M3 server + load generator | next |
-| M4 fast attention, CUDA graphs, 4-bit kernel | needs GPU |
+| M3 OpenAI-compatible server + load generator | done, CPU-tested |
+| M4 fast attention, CUDA graphs, 4-bit kernel | next, needs GPU |
 | M5 evaluation vs vLLM | needs GPU |
 
 No performance numbers yet. They will go here, with the exact setup, once measured.
@@ -31,7 +31,18 @@ The tests use tiny randomly initialized Llama and Qwen2 models, so nothing is do
 test (`tests/test_m1_m2_engine.py`) runs a dozen requests through the batched, paged, preempting
 engine and checks every output is identical to running that request alone.
 
-## Use it
+## Serve it
+
+```bash
+pip install -e ".[server]"
+python -m minserve.server --model Qwen/Qwen2.5-1.5B-Instruct --port 8000
+curl localhost:8000/v1/completions -d '{"prompt": "The capital of France is", "max_tokens": 16, "stream": true}'
+python bench/load.py --url http://localhost:8000 --num-requests 200 --request-rate 4
+```
+
+The load generator works against `vllm serve` unchanged, which is how the two get compared.
+
+## Use it as a library
 
 ```python
 from minserve.model import CausalLM

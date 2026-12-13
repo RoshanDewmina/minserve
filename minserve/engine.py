@@ -19,7 +19,7 @@ from .model import CausalLM
 from .paged import PagedKVCache
 from .sampling import SamplingParams, sample
 from .scheduler import Scheduler, SchedulerConfig
-from .sequence import Sequence
+from .sequence import Sequence, Status
 
 
 @dataclass
@@ -72,6 +72,13 @@ class LLMEngine:
         self.scheduler.add(seq)
         self.seqs[seq.seq_id] = seq
         return seq.seq_id
+
+    def abort(self, seq_id: int) -> None:
+        """Stop a request early (e.g. the client disconnected) and free its blocks at once.
+        Without this, a closed browser tab would keep holding KV memory until max_tokens."""
+        seq = self.seqs.get(seq_id)
+        if seq is not None and seq.status != Status.FINISHED:
+            self.scheduler.finish(seq, "abort")
 
     def has_unfinished(self) -> bool:
         return self.scheduler.has_work()
