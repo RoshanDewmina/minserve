@@ -23,6 +23,18 @@ until curl -sf localhost:8001/health > /dev/null; do
   kill -0 $VPID 2>/dev/null || { echo "vLLM exited, see bench/results/vllm_server.log"; exit 1; }; sleep 5
 done
 KV_TOKENS=$(grep -oP 'GPU KV cache size: \K[0-9,]+' bench/results/vllm_server.log | tr -d , | head -1 || true)
+if [ -z "$KV_TOKENS" ]; then
+  # vLLM 0.35 no longer logs a token count, only "Available KV cache memory: 5.36 GiB". Convert it
+  # with the model's own sizes: 2 (K,V) x layers x kv heads x head_dim x 2 bytes (fp16) per token.
+  KV_GIB=$(grep -oP 'Available KV cache memory: \K[0-9.]+' bench/results/vllm_server.log | head -1 || true)
+  if [ -n "$KV_GIB" ]; then
+    KV_TOKENS=$(python -c "
+from transformers import AutoConfig
+c = AutoConfig.from_pretrained('$MODEL')
+d = c.hidden_size // c.num_attention_heads
+print(int($KV_GIB * 2**30 // (2 * c.num_hidden_layers * c.num_key_value_heads * d * 2)))")
+  fi
+fi
 echo "vLLM KV cache: ${KV_TOKENS:-unknown} tokens"
 
 sweep () {  # $1 = label, $2 = port
@@ -37,7 +49,7 @@ kill $VPID; wait $VPID || true
 # 2. our engine with the same KV capacity
 BLOCKS_ARG=()
 if [ -n "${KV_TOKENS:-}" ]; then BLOCKS_ARG=(--num-blocks $((KV_TOKENS / 16))); fi
-python -m minserve.server --model "$MODEL" --port 8000 "${BLOCKS_ARG[@]}" > bench/results/minserve_server.log 2>&1 & MPID=$!
+python -m minserve.server --model "$MODEL" --port 8000 --attn-backend "${ATTN:-triton}" "${BLOCKS_ARG[@]}" > bench/results/minserve_server.log 2>&1 & MPID=$!
 until curl -sf localhost:8000/health > /dev/null; do
   kill -0 $MPID 2>/dev/null || { echo "minserve exited, see bench/results/minserve_server.log"; exit 1; }; sleep 5
 done

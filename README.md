@@ -18,7 +18,27 @@ Design, milestones and the "explain this" checklists: [DESIGN.md](DESIGN.md).
 | M4 fast attention, CUDA graphs, 4-bit kernel | next, needs GPU |
 | M5 evaluation vs vLLM | needs GPU |
 
-No performance numbers yet. They will go here, with the exact setup, once measured.
+## First measurement (2026-12-13): far behind vLLM, as expected at this stage
+
+RTX 5070 12 GB, WSL2, Qwen2.5-1.5B-Instruct fp16, 512 input / 128 output tokens, 300 requests per
+point, Poisson arrivals, both engines with about 5.2 to 5.4 GiB of KV cache. vLLM 0.35.0 with its
+defaults (FlashAttention 2, CUDA graphs, torch.compile). minserve at commit acc2cc2, which only had
+the reference attention path: per layer, a Python loop over sequences that gathers each context and
+runs plain PyTorch attention.
+
+| Request rate (req/s) | vLLM TTFT p50 | minserve TTFT p50 | vLLM TPOT p50 | minserve TPOT p50 |
+|---|---|---|---|---|
+| 1 | 37 ms | 79 ms | 6.3 ms | 40 ms |
+| 2 | 39 ms | 511 ms | 6.6 ms | 395 ms |
+| 4 | 41 ms | 20.0 s | 7.0 ms | 540 ms |
+| unlimited | 5.5 s | 77.6 s | 34 ms | 606 ms |
+
+Saturation throughput: vLLM 25.0 req/s (3,198 output tok/s), minserve 1.7 req/s (216 tok/s), about
+15x lower. minserve saturates just under 2 req/s, so every point above that is queueing. With up to
+64 sequences per step and 28 layers, the reference path makes about 1,800 small attention calls per
+step, which fits the ~600 ms per token. The Triton paged-attention backend (now the default on GPU)
+replaces that loop with one kernel launch per layer; it is the next thing to measure. Raw results:
+`bench/results/2026-12-13_rtx5070_ref-backend/`.
 
 ## Run the tests (CPU, offline, a few seconds)
 
