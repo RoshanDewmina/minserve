@@ -1,0 +1,36 @@
+"""Tiny randomly initialized models. No downloads: tests run offline on a CPU in seconds.
+
+Random weights are enough to check the math: if our forward matches HF's on random weights, it
+matches on real ones too (same code path). fp32 so differences mean bugs, not rounding.
+"""
+
+import pytest
+import torch
+from transformers import LlamaConfig, LlamaForCausalLM, Qwen2Config, Qwen2ForCausalLM
+
+from minserve.model import CausalLM
+
+TINY = dict(
+    vocab_size=128, hidden_size=64, intermediate_size=128, num_hidden_layers=2,
+    num_attention_heads=4, num_key_value_heads=2,  # GQA, 2 query heads per kv head
+    max_position_embeddings=512,
+    # Default init (std 0.02) makes a tiny random model nearly ignore attention, so greedy output
+    # would look right even with broken attention. Larger weights make every token depend on context.
+    initializer_range=0.2,
+)
+
+
+def _build(kind: str, tie: bool):
+    torch.manual_seed(0)
+    if kind == "llama":
+        hf = LlamaForCausalLM(LlamaConfig(**TINY, tie_word_embeddings=tie))
+    else:
+        hf = Qwen2ForCausalLM(Qwen2Config(**TINY, tie_word_embeddings=tie))
+    hf = hf.float().eval()
+    return hf, CausalLM.from_hf_model(hf)
+
+
+@pytest.fixture(params=[("llama", False), ("qwen2", True)], ids=["llama", "qwen2-tied"])
+def models(request):
+    """(hf_model, our_model) pair with identical weights."""
+    return _build(*request.param)
