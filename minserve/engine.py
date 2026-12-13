@@ -1,0 +1,134 @@
+"""M2: the engine loop. schedule -> build one flattened batch -> forward -> sample -> update.
+
+    while there is work:
+        out = scheduler.schedule()           # who runs this step, how many tokens each
+        ids, positions = concat(new tokens)  # one row of T tokens, no padding
+        hidden = model(ids, positions, cache)
+        for each seq: sample from the hidden state of its LAST new token
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+
+import torch
+
+from .block_manager import BlockManager
+from .model import CausalLM
+from .paged import PagedKVCache
+from .sampling import SamplingParams, sample
+from .scheduler import Scheduler, SchedulerConfig
+from .sequence import Sequence
+
+
+@dataclass
+class StepEvent:
+    seq_id: int
+    token: int
+    finished: bool
+    finish_reason: str | None
+
+
+@dataclass
+class StepStats:
+    num_seqs: int
+    num_prefill_tokens: int
+    num_decode_tokens: int
+    num_preempted: int
+    blocks_used: int
+
+
+class LLMEngine:
+    def __init__(
+        self,
+        model: CausalLM,
+        num_blocks: int,
+        block_size: int = 16,
+        scheduler_config: SchedulerConfig | None = None,
+        eos_token_id: int | None = None,
+    ):
+        cfg = model.cfg
+        self.model = model
+        self.device = model.lm_head.weight.device
+        dtype = model.lm_head.weight.dtype
+        self.block_manager = BlockManager(num_blocks, block_size)
+        self.cache = PagedKVCache(cfg.num_layers, num_blocks, block_size, cfg.num_kv_heads, cfg.head_dim, dtype, self.device)
+        self.scheduler = Scheduler(scheduler_config or SchedulerConfig(), self.block_manager)
+        self.eos_token_id = eos_token_id
+        self.seqs: dict[int, Sequence] = {}
+        self.stats: list[StepStats] = []
+
+    @staticmethod
+    def num_blocks_for_memory(model: CausalLM, kv_cache_bytes: int, block_size: int = 16) -> int:
+        """How many blocks fit in a memory budget. On a GPU the budget is what is left after
+        weights and activations; that number decides the maximum batch size."""
+        c = model.cfg
+        per_block = PagedKVCache.bytes_per_block(c.num_layers, block_size, c.num_kv_heads, c.head_dim, model.lm_head.weight.dtype)
+        return kv_cache_bytes // per_block
+
+    def add_request(self, prompt_ids: list[int], params: SamplingParams) -> int:
+        seq = Sequence(list(prompt_ids), params)
+        self.scheduler.add(seq)
+        self.seqs[seq.seq_id] = seq
+        return seq.seq_id
+
+    def has_unfinished(self) -> bool:
+        return self.scheduler.has_work()
+
+    def step(self) -> list[StepEvent]:
+        out = self.scheduler.schedule()
+        self.stats.append(StepStats(
+            len(out.seqs), out.num_prefill_tokens, out.num_decode_tokens, len(out.preempted),
+            self.block_manager.num_blocks - self.block_manager.num_free,
+        ))
+        if not out.seqs:
+            return []
+
+        # Build the flattened batch: each sequence contributes the tokens it has not computed yet.
+        ids, positions, meta, last_rows = [], [], [], []
+        for seq in out.seqs:
+            start, end = seq.num_computed, len(seq)
+            ids.extend(seq.tokens[start:end])
+            positions.extend(range(start, end))
+            meta.append((seq.block_table, start, end))
+            last_rows.append(len(ids) - 1)  # this sequence's last token predicts its next token
+        ids_t = torch.tensor(ids, device=self.device)
+        pos_t = torch.tensor(positions, device=self.device)
+
+        self.cache.begin_forward(meta, pos_t)
+        hidden = self.model(ids_t, pos_t, self.cache)
+        self.cache.end_forward()
+        logits = self.model.compute_logits(hidden[last_rows])  # [num_seqs, vocab]
+
+        now = time.perf_counter()
+        events = []
+        for seq, row in zip(out.seqs, logits):
+            seq.num_computed = len(seq)  # everything up to here now has K/V in the cache
+            token = sample(row, seq.params, seq.generator)
+            seq.output_ids.append(token)
+            if seq.first_token_time is None:
+                seq.first_token_time = now
+            seq.token_times.append(now)
+            reason = self._finish_reason(seq, token)
+            if reason:
+                self.scheduler.finish(seq, reason)
+            events.append(StepEvent(seq.seq_id, token, reason is not None, reason))
+        return events
+
+    def _finish_reason(self, seq: Sequence, token: int) -> str | None:
+        p = seq.params
+        if token in p.stop_token_ids or (token == self.eos_token_id and not p.ignore_eos):
+            return "stop"
+        if len(seq.output_ids) >= p.max_tokens:
+            return "length"
+        return None
+
+    def generate(self, prompts: list[list[int]], params: SamplingParams | list[SamplingParams]) -> list[list[int]]:
+        """Offline helper: submit everything, run until done, return outputs in input order."""
+        if isinstance(params, SamplingParams):
+            params = [params] * len(prompts)
+        ids = [self.add_request(p, sp) for p, sp in zip(prompts, params)]
+        while self.has_unfinished():
+            self.step()
+        return [self.seqs[i].output_ids for i in ids]
