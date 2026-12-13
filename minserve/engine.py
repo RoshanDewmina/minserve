@@ -69,7 +69,15 @@ class LLMEngine:
         return kv_cache_bytes // per_block
 
     def add_request(self, prompt_ids: list[int], params: SamplingParams) -> int:
-        seq = Sequence(list(prompt_ids), params)
+        # Validate before anything touches the GPU. An empty prompt gives a step with nothing to
+        # compute (it used to crash inside index_copy_), and an out-of-range token id makes the
+        # embedding lookup fail with a CUDA device-side assert, which kills the whole process.
+        if len(prompt_ids) == 0:
+            raise ValueError("prompt is empty")
+        vocab = self.model.cfg.vocab_size
+        if any(not 0 <= int(t) < vocab for t in prompt_ids):
+            raise ValueError(f"prompt has token ids outside [0, {vocab})")
+        seq = Sequence([int(t) for t in prompt_ids], params)
         self.scheduler.add(seq)
         self.seqs[seq.seq_id] = seq
         return seq.seq_id

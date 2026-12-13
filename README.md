@@ -55,6 +55,10 @@ On a machine with an NVIDIA GPU the same command also runs every engine and atte
 GPU, against the CPU reference, plus a Triton kernel test at Qwen2.5-1.5B's real shapes in fp16.
 `pytest -m gpu` runs only those; `pytest -rs` lists what was skipped and why.
 
+`tests/test_invariants.py` checks what output comparisons can't see: scheduler limits and victim
+choice, sampling knobs, stop conditions and streaming text. `python tools/mutation_check.py` plants
+29 known bugs one at a time and reports any the tests miss.
+
 ## Serve it
 
 ```bash

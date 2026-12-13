@@ -72,3 +72,20 @@ def test_stops_on_stop_token(models):
     stop_at = first[3]
     out = generate(ours, prompt, SamplingParams(max_tokens=10, stop_token_ids=[stop_at]))
     assert out[-1] == stop_at and len(out) == first.index(stop_at) + 1
+
+
+def test_rope_angles_stay_exact_in_fp16(models):
+    """model.half() used to round RoPE's inverse frequencies to fp16. The angle is position times
+    frequency, so the error grows with position: wrong tokens on long prompts. The cos/sin must
+    match a float64 computation to fp16 output precision at any position."""
+    _, ours = models
+    half = ours.to(torch.float16)
+    rot = half.model.rotary
+    pos = torch.tensor([0, 1, 1000, 4000, 32000])
+    cos, sin = rot(pos, torch.float16)
+    D, theta = rot.head_dim, rot.theta
+    inv = 1.0 / theta ** (torch.arange(0, D, 2, dtype=torch.float64) / D)
+    ang = pos.double()[:, None] * inv[None, :]
+    ang = torch.cat([ang, ang], dim=-1)
+    torch.testing.assert_close(cos.double(), ang.cos(), atol=2e-3, rtol=0)
+    torch.testing.assert_close(sin.double(), ang.sin(), atol=2e-3, rtol=0)

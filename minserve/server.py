@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -33,6 +34,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from .engine import LLMEngine, StepEvent
 from .sampling import SamplingParams
+
+log = logging.getLogger("minserve.server")
 
 
 @dataclass
@@ -92,13 +95,31 @@ class AsyncEngine:
                 self.wakeup.clear()
                 await self.wakeup.wait()  # idle: sleep until a request arrives, do not spin
                 continue
-            events: list[StepEvent] = await asyncio.to_thread(self.engine.step)
+            try:
+                events: list[StepEvent] = await asyncio.to_thread(self.engine.step)
+            except Exception as e:  # noqa: BLE001
+                # A failed step must not take the server down with it: before this, the loop task
+                # died and every request in flight, and every later one, waited forever. Fail the
+                # requests that were in the batch, free their blocks, and keep serving.
+                log.exception("engine step failed; failing %d in-flight requests", len(self.queues))
+                for seq_id, q in list(self.queues.items()):
+                    self.engine.abort(seq_id)
+                    q.put_nowait(EngineError(repr(e)))
+                    self._close(seq_id)
+                continue
             for ev in events:
                 q = self.queues.get(ev.seq_id)
                 if q is not None:
                     q.put_nowait(ev)
                 if ev.finished:
                     self._close(ev.seq_id)
+
+
+@dataclass
+class EngineError:
+    """Put on a request's queue instead of a StepEvent when the engine failed mid-request."""
+
+    message: str
 
 
 class IncrementalDetokenizer:
@@ -146,27 +167,27 @@ def build_app(engine: LLMEngine, tokenizer=None, model_name: str = "minserve") -
     @app.post("/v1/completions")
     async def completions(request: Request):
         body = await request.json()
-        prompt = body["prompt"]
-        if isinstance(prompt, str):
-            if tokenizer is None:
-                return JSONResponse({"error": "server has no tokenizer; send token ids"}, status_code=400)
-            prompt_ids = tokenizer.encode(prompt)
-        else:
-            prompt_ids = [int(t) for t in prompt]
-        params = SamplingParams(
-            max_tokens=int(body.get("max_tokens", 16)),
-            temperature=float(body.get("temperature", 1.0)),  # OpenAI's default is 1, not greedy
-            top_p=float(body.get("top_p", 1.0)),
-            top_k=int(body.get("top_k", 0) or 0),
-            stop_token_ids=list(body.get("stop_token_ids", [])),
-            ignore_eos=bool(body.get("ignore_eos", False)),
-            seed=body.get("seed"),
-        )
-        aeng = state["engine"]
         try:
-            seq_id, queue = await aeng.submit(prompt_ids, params)
-        except ValueError as e:
-            return JSONResponse({"error": str(e)}, status_code=400)
+            prompt = body["prompt"]
+            if isinstance(prompt, str):
+                if tokenizer is None:
+                    return JSONResponse({"error": "server has no tokenizer; send token ids"}, status_code=400)
+                prompt_ids = tokenizer.encode(prompt)
+            else:
+                prompt_ids = [int(t) for t in prompt]
+            params = SamplingParams(
+                max_tokens=int(body.get("max_tokens", 16)),
+                temperature=float(body.get("temperature", 1.0)),  # OpenAI's default is 1, not greedy
+                top_p=float(body.get("top_p", 1.0)),
+                top_k=int(body.get("top_k", 0) or 0),
+                stop_token_ids=[int(t) for t in body.get("stop_token_ids", [])],
+                ignore_eos=bool(body.get("ignore_eos", False)),
+                seed=body.get("seed"),
+            )
+            seq_id, queue = await state["engine"].submit(prompt_ids, params)
+        except (KeyError, TypeError, ValueError) as e:  # bad request: say so, touch nothing
+            return JSONResponse({"error": f"invalid request: {e!r}"}, status_code=400)
+        aeng = state["engine"]
         req_id, created = f"cmpl-{uuid.uuid4().hex}", int(time.time())
         detok = IncrementalDetokenizer(tokenizer)
 
@@ -180,17 +201,20 @@ def build_app(engine: LLMEngine, tokenizer=None, model_name: str = "minserve") -
 
         if body.get("stream", False):
             async def sse():
-                n = 0
+                n, ev = 0, None
                 try:
                     while True:
                         ev = await queue.get()
+                        if isinstance(ev, EngineError):
+                            yield f"data: {json.dumps({'error': ev.message})}\n\n"
+                            return
                         n += 1
                         yield f"data: {json.dumps(chunk(detok.add(ev.token), [ev.token], ev.finish_reason))}\n\n"
                         if ev.finished:
                             break
                     yield "data: [DONE]\n\n"
                 finally:
-                    if n == 0 or not ev.finished:  # client went away mid-stream: free the KV cache now
+                    if not isinstance(ev, EngineError) and (n == 0 or not ev.finished):  # client went away mid-stream: free the KV cache now
                         aeng.abort(seq_id)
 
             return StreamingResponse(sse(), media_type="text/event-stream")
@@ -198,6 +222,8 @@ def build_app(engine: LLMEngine, tokenizer=None, model_name: str = "minserve") -
         ids, text = [], []
         while True:
             ev = await queue.get()
+            if isinstance(ev, EngineError):
+                return JSONResponse({"error": ev.message}, status_code=500)
             ids.append(ev.token)
             text.append(detok.add(ev.token))
             if ev.finished:

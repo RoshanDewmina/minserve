@@ -15,6 +15,18 @@ class SamplingParams:
     ignore_eos: bool = False  # benchmarks set this so every request produces exactly max_tokens
     seed: int | None = None
 
+    def __post_init__(self):
+        # Reject nonsense at the door. A bad value that gets into a running batch either crashes
+        # the step (and with it every other request) or silently does something odd.
+        if self.max_tokens < 1:
+            raise ValueError("max_tokens must be at least 1")
+        if self.temperature < 0:
+            raise ValueError("temperature must be >= 0")
+        if self.top_k < 0:
+            raise ValueError("top_k must be >= 0 (0 = off)")
+        if not 0.0 < self.top_p <= 1.0:
+            raise ValueError("top_p must be in (0, 1]")
+
 
 def sample(logits: torch.Tensor, params: SamplingParams, generator: torch.Generator | None = None) -> int:
     """logits: [vocab] fp32 for ONE sequence. Returns a token id.

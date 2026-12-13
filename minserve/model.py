@@ -101,11 +101,24 @@ class RotaryEmbedding(nn.Module):
 
     def __init__(self, head_dim: int, theta: float):
         super().__init__()
-        inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self.head_dim, self.theta = head_dim, theta
+        # Not a registered buffer on purpose: model.half() / .to(torch.float16) casts every buffer,
+        # and an fp16 inv_freq is off by up to ~0.05% per channel. The angle is position * inv_freq,
+        # so that error grows with position: at a few thousand tokens the rotation is visibly wrong
+        # and long prompts decode to different tokens. Kept in fp32, cached per device.
+        self._inv_freq: dict[torch.device, torch.Tensor] = {}
+
+    def inv_freq(self, device) -> torch.Tensor:
+        device = torch.device(device)
+        if device not in self._inv_freq:
+            exponents = torch.arange(0, self.head_dim, 2, dtype=torch.float64) / self.head_dim
+            self._inv_freq[device] = (1.0 / self.theta ** exponents).float().to(device)
+        return self._inv_freq[device]
 
     def forward(self, positions: torch.Tensor, dtype: torch.dtype):
-        freqs = positions.float()[:, None] * self.inv_freq[None, :]  # [T, D/2]
+        # fp32 angles: positions up to 2^24 are exact in fp32, and fp32 sin/cos of large angles is
+        # what Hugging Face computes too.
+        freqs = positions.float()[:, None] * self.inv_freq(positions.device)[None, :]  # [T, D/2]
         emb = torch.cat([freqs, freqs], dim=-1)  # [T, D] (HF's "rotate_half" layout)
         return emb.cos().to(dtype), emb.sin().to(dtype)
 

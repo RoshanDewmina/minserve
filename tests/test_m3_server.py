@@ -106,3 +106,41 @@ def test_metrics_by_hand():
     s = summarize([r], wall_time=2.0, slo_ttft=1.0, slo_tpot=0.5)
     assert s["output_throughput_tok_s"] == 1.5 and s["goodput_req_s"] == 0.5
     assert percentile([1, 2, 3, 4], 50) == 2.5
+
+
+@pytest.mark.parametrize("body", [
+    {"prompt": [], "max_tokens": 4},                      # empty prompt: used to kill the engine loop
+    {"prompt": [1, 2, 10_000], "max_tokens": 4},          # token id outside the vocabulary
+    {"prompt": [1, 2], "max_tokens": 0},
+    {"prompt": [1, 2], "max_tokens": 4, "top_p": 0},
+    {"prompt": [1, 2], "max_tokens": 4, "temperature": -1},
+    {"prompt": [1, 2], "max_tokens": "lots"},
+    {"max_tokens": 4},                                    # no prompt at all
+], ids=["empty", "bad-id", "max0", "top_p0", "temp-neg", "max-str", "no-prompt"])
+def test_bad_request_is_rejected_and_server_keeps_serving(server, body):
+    url, engine, model = server
+    r = httpx.post(f"{url}/v1/completions", json={**body, "stream": True}, timeout=10)
+    assert r.status_code == 400
+    # the next, valid request is still served, correctly
+    assert _stream(url, [1, 2, 3], 6) == generate(model, [1, 2, 3], SamplingParams(max_tokens=6))
+    assert engine.block_manager.num_free == 128
+
+
+def test_failed_step_fails_its_requests_but_not_the_server(server, monkeypatch):
+    """If a step raises (a kernel bug, out of memory), the requests in that batch get an error and
+    the server goes on serving new ones, with every KV block returned."""
+    url, engine, model = server
+    real_step = engine.step
+    calls = {"n": 0}
+
+    def flaky_step():
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("simulated CUDA error")
+        return real_step()
+
+    monkeypatch.setattr(engine, "step", flaky_step)
+    r = httpx.post(f"{url}/v1/completions", json={"prompt": [1, 2, 3], "max_tokens": 10, "temperature": 0}, timeout=10)
+    assert r.status_code == 500 and "simulated" in r.json()["error"]
+    assert engine.block_manager.num_free == 128
+    assert _stream(url, [4, 5], 6) == generate(model, [4, 5], SamplingParams(max_tokens=6))
