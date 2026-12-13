@@ -4,8 +4,16 @@ Random weights are enough to check the math: if our forward matches HF's on rand
 matches on real ones too (same code path). fp32 so differences mean bugs, not rounding.
 """
 
-import pytest
-import torch
+import os
+import shutil
+
+# Triton kernels run in Triton's CPU interpreter when there is no NVIDIA GPU. The variable must be
+# set before anything imports triton (torch and transformers may), hence here at the very top.
+if shutil.which("nvidia-smi") is None:
+    os.environ.setdefault("TRITON_INTERPRET", "1")
+
+import pytest  # noqa: E402
+import torch  # noqa: E402
 from transformers import LlamaConfig, LlamaForCausalLM, Qwen2Config, Qwen2ForCausalLM
 
 from minserve.model import CausalLM

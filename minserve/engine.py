@@ -47,13 +47,14 @@ class LLMEngine:
         block_size: int = 16,
         scheduler_config: SchedulerConfig | None = None,
         eos_token_id: int | None = None,
+        attn_backend: str = "ref",
     ):
         cfg = model.cfg
         self.model = model
         self.device = model.lm_head.weight.device
         dtype = model.lm_head.weight.dtype
         self.block_manager = BlockManager(num_blocks, block_size)
-        self.cache = PagedKVCache(cfg.num_layers, num_blocks, block_size, cfg.num_kv_heads, cfg.head_dim, dtype, self.device)
+        self.cache = PagedKVCache(cfg.num_layers, num_blocks, block_size, cfg.num_kv_heads, cfg.head_dim, dtype, self.device, attn_backend)
         self.scheduler = Scheduler(scheduler_config or SchedulerConfig(), self.block_manager)
         self.eos_token_id = eos_token_id
         self.seqs: dict[int, Sequence] = {}

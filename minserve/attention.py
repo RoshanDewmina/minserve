@@ -36,3 +36,21 @@ def attention_ref(
     probs = torch.softmax(scores, dim=-1)
     out = torch.einsum("hts,shd->thd", probs, v.float())
     return out.to(q.dtype)
+
+
+def attention_sdpa(q, k, v, q_positions):
+    """Same contract as attention_ref, using PyTorch's fused scaled_dot_product_attention, which
+    picks an efficient kernel for the hardware (memory-efficient or math on sm_120). Still one call
+    per sequence after a gather, so it removes the slow math but not the Python loop or the copy."""
+    import torch.nn.functional as F
+
+    Tq, S = q.shape[0], k.shape[0]
+    if Tq == 1:
+        mask = None  # one query at the newest position sees the whole context
+    else:
+        mask = torch.arange(S, device=q.device)[None, :] <= q_positions[:, None]  # True = may attend
+    out = F.scaled_dot_product_attention(
+        q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1),  # [heads, tokens, D]
+        attn_mask=mask, enable_gqa=k.shape[1] != q.shape[1],
+    )
+    return out.transpose(0, 1)

@@ -18,7 +18,9 @@ from dataclasses import dataclass
 
 import torch
 
-from .attention import attention_ref
+from .attention import attention_ref, attention_sdpa
+
+BACKENDS = ("ref", "sdpa", "triton")
 
 
 @dataclass
@@ -31,7 +33,11 @@ class SeqSlice:
 
 
 class PagedKVCache:
-    def __init__(self, num_layers, num_blocks, block_size, num_kv_heads, head_dim, dtype, device="cpu"):
+    def __init__(self, num_layers, num_blocks, block_size, num_kv_heads, head_dim, dtype, device="cpu", attn_backend="ref"):
+        """attn_backend: "ref" (gather + plain PyTorch, the test oracle), "sdpa" (gather + PyTorch's fused
+        attention), "triton" (kernels/paged_attention.py, reads blocks in place, no gather)."""
+        assert attn_backend in BACKENDS, attn_backend
+        self.attn_backend = attn_backend
         shape = (num_layers, num_blocks * block_size, num_kv_heads, head_dim)  # stored flat by slot
         self.k = torch.zeros(shape, dtype=dtype, device=device)
         self.v = torch.zeros(shape, dtype=dtype, device=device)
@@ -62,18 +68,36 @@ class PagedKVCache:
             self.slices.append(SeqSlice(row, row + n, self.slots_for(block_table, 0, end)))
             row += n
         self.slot_mapping = torch.cat(write_slots)  # [T]: where each new token's K/V goes
+        if self.attn_backend == "triton":
+            # The kernel needs the block tables as one padded int32 tensor, plus, per token, which
+            # sequence it belongs to. Built once per step, shared by all layers.
+            width = max(len(bt) for bt, _, _ in batch)
+            tables = torch.zeros(len(batch), width, dtype=torch.int32)
+            for i, (bt, _, _) in enumerate(batch):
+                tables[i, : len(bt)] = torch.tensor(bt, dtype=torch.int32)
+            self.block_tables = tables.to(self.device)
+            self.seq_idx = torch.repeat_interleave(
+                torch.arange(len(batch)), torch.tensor([end - start for _, start, end in batch])
+            ).to(device=self.device, dtype=torch.int32)
+            self.q_pos = positions.to(torch.int32)
 
     def attend(self, layer: int, q, k, v):
         # 1. write all new tokens of all sequences in one scatter
         self.k[layer].index_copy_(0, self.slot_mapping, k)
         self.v[layer].index_copy_(0, self.slot_mapping, v)
+        if self.attn_backend == "triton":
+            from .kernels.paged_attention import paged_attention
+
+            return paged_attention(q, self.k[layer], self.v[layer], self.block_tables, self.seq_idx,
+                                   self.q_pos, self.block_size)
         # 2. each sequence attends over its own context only. Sequences never see each other's
         #    tokens, which is why batching different requests together is safe.
+        attn = attention_sdpa if self.attn_backend == "sdpa" else attention_ref
         out = torch.empty_like(q)
         for s in self.slices:
             ctx_k = self.k[layer, s.context_slots]  # gather through the block table
             ctx_v = self.v[layer, s.context_slots]
-            out[s.q_start : s.q_end] = attention_ref(q[s.q_start : s.q_end], ctx_k, ctx_v, self.positions[s.q_start : s.q_end])
+            out[s.q_start : s.q_end] = attn(q[s.q_start : s.q_end], ctx_k, ctx_v, self.positions[s.q_start : s.q_end])
         return out
 
     def end_forward(self) -> None:

@@ -222,6 +222,8 @@ def main():
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--block-size", type=int, default=16)
     ap.add_argument("--kv-fraction", type=float, default=0.8)
+    ap.add_argument("--attn-backend", choices=["ref", "sdpa", "triton"], default=None,
+                    help="default: triton on a GPU, ref on CPU")
     ap.add_argument("--num-blocks", type=int, default=0, help="fix the KV cache size (to match vLLM's); 0 = from free memory")
     ap.add_argument("--max-num-seqs", type=int, default=128)
     ap.add_argument("--max-num-batched-tokens", type=int, default=4096)
@@ -240,7 +242,8 @@ def main():
         num_blocks = 2048
     engine = LLMEngine(model, num_blocks, args.block_size,
                        SchedulerConfig(args.max_num_seqs, args.max_num_batched_tokens),
-                       eos_token_id=tokenizer.eos_token_id)
+                       eos_token_id=tokenizer.eos_token_id,
+                       attn_backend=args.attn_backend or ("triton" if device == "cuda" else "ref"))
     print(f"KV cache: {num_blocks} blocks x {args.block_size} tokens = {num_blocks * args.block_size} token slots")
     uvicorn.run(build_app(engine, tokenizer, args.model), host="0.0.0.0", port=args.port)
 

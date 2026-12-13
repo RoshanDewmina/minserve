@@ -11,6 +11,7 @@ mkdir -p bench/results
 
 python gpu/check_gpu.py                       # stops here if PyTorch, Triton or the engine can't use the GPU
 pytest -q
+python bench/attention.py --out bench/results/attention.json   # ref vs sdpa vs triton, one layer
 
 # 1. vLLM first: it reports how many KV-cache tokens fit. We give our engine the same number, so
 #    the comparison is at equal KV memory, not "whoever grabbed more memory wins".

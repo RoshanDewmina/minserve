@@ -51,7 +51,8 @@ def run_minserve(args):
     else:
         num_blocks = 4096
     engine = LLMEngine(model, num_blocks, args.block_size,
-                       SchedulerConfig(args.max_num_seqs, args.max_num_batched_tokens))
+                       SchedulerConfig(args.max_num_seqs, args.max_num_batched_tokens),
+                       attn_backend=args.attn_backend or ("triton" if device == "cuda" else "ref"))
     params = SamplingParams(max_tokens=out_len, temperature=0.0, ignore_eos=True)
     t0 = time.perf_counter()
     ids = [engine.add_request(p, params) for p in prompts]
@@ -96,6 +97,8 @@ if __name__ == "__main__":
     ap.add_argument("--block-size", type=int, default=16)
     ap.add_argument("--max-num-seqs", type=int, default=128)
     ap.add_argument("--max-num-batched-tokens", type=int, default=4096)
+    ap.add_argument("--attn-backend", choices=["ref", "sdpa", "triton"], default=None,
+                    help="default: triton on a GPU, ref on CPU")
     ap.add_argument("--num-blocks", type=int, default=0, help="fix the KV cache size; 0 = from free memory")
     ap.add_argument("--kv-fraction", type=float, default=0.8, help="share of free GPU memory for KV blocks")
     ap.add_argument("--vllm-gpu-util", type=float, default=0.75, help="lower on a GPU that also drives a display")

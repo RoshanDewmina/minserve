@@ -4,7 +4,7 @@ A small LLM inference server, written from scratch in Python/PyTorch, with a pag
 continuous batching, measured against vLLM on one GPU. The goal is not to beat vLLM. The goal is to
 build each piece vLLM is built from, measure what each piece buys, and be able to explain every line.
 
-Status (2026-12-13): M0 to M3 done and tested on CPU (30 tests). M4 onward needs a GPU.
+Status (2026-12-13): M0 to M3 done and tested on CPU. M4 started: SDPA and Triton paged-attention backends written and tested on CPU (Triton via its interpreter); speed not measured yet. 37 tests.
 
 ## 1. Architecture
 
@@ -60,6 +60,7 @@ stateDiagram-v2
 | `engine.py` | M2 | 134 | step loop, flattened batch, per-step stats |
 | `server.py` | M3 | 246 | FastAPI app, engine loop in a worker thread, SSE streaming, abort on disconnect |
 | `bench/load.py`, `bench/metrics.py` | M3 | 189 | open-loop Poisson load generator, TTFT/TPOT/ITL/goodput |
+| `kernels/paged_attention.py` | M4 | 93 | Triton paged attention: block-table reads, online softmax, GQA |
 | `quant.py` | kernel | 96 | 4-bit reference format, `QuantLinear` |
 
 Models supported: Llama-architecture models with plain RoPE (SmolLM2, TinyLlama) and Qwen2/Qwen2.5.
@@ -115,14 +116,20 @@ Explain this:
 - [ ] Open-loop vs closed-loop load, and why only open-loop shows the point where queueing makes TTFT explode.
 - [ ] TTFT, TPOT, ITL, goodput: compute each by hand from a list of timestamps (`test_metrics_by_hand`).
 
-### M4: make it fast enough to be worth measuring (GPU)
+### M4: make it fast enough to be worth measuring (GPU; attention backends written)
 The CPU reference path would lose to vLLM by 100x for reasons unrelated to the ideas. Swap in, one at a time, measuring each:
 1. Attention backend. The target GPU is an RTX 5070 (sm_120), where FlashAttention was reported unsupported in early 2026, so: first PyTorch SDPA per sequence over the gathered context (a quick win, works everywhere), then our own Triton paged-attention kernel that reads blocks in place (what vLLM's `TRITON_ATTN` backend does on these cards). Our `attention_ref` stays as the test oracle.
 2. Batched sampling on the GPU (one kernel for the batch instead of a Python loop).
 3. CUDA graphs for decode steps at fixed batch sizes (removes Python and launch overhead, which dominates small decode steps).
 4. The 4-bit Triton kernel in place of the fp16 linears (see `KERNEL_INTERFACE.md`).
 
-Explain this: kernel launch overhead and why CUDA graphs need fixed shapes; what FlashAttention does differently (tiling, online softmax, no T x S matrix in memory).
+Explain this:
+- [ ] Online softmax: why rescaling by exp(m_old - m_new) gives exactly the same result as softmax over the full row, and why it means no T x S score matrix in memory.
+- [ ] How the kernel finds a context token's K: position -> block table -> slot -> pointer, inside the kernel instead of a gather copy.
+- [ ] Why one program per (token, head) is fine for decode and wasteful for prefill (no K/V reuse across query tokens); what a tiled prefill kernel changes.
+- [ ] GQA in a kernel: query head h reads kv head h // GROUP; nothing is copied.
+- [ ] Kernel launch overhead, and why CUDA graphs need fixed shapes (hence padding the decode batch to a few fixed sizes).
+- [ ] How to test a GPU kernel without a GPU (TRITON_INTERPRET=1) and what that can't tell you (speed, races).
 
 ### M5: evaluation vs vLLM (on your RTX 5070)
 See section 4.
