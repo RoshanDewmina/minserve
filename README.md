@@ -31,6 +31,10 @@ The tests use tiny randomly initialized Llama and Qwen2 models, so nothing is do
 test (`tests/test_m1_m2_engine.py`) runs a dozen requests through the batched, paged, preempting
 engine and checks every output is identical to running that request alone.
 
+On a machine with an NVIDIA GPU the same command also runs every engine and attention test on the
+GPU, against the CPU reference, plus a Triton kernel test at Qwen2.5-1.5B's real shapes in fp16.
+`pytest -m gpu` runs only those; `pytest -rs` lists what was skipped and why.
+
 ## Serve it
 
 ```bash

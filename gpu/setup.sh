@@ -10,7 +10,8 @@ VLLM=${VLLM:-vllm}                            # e.g. VLLM=~/.venv-vllm/bin/vllm 
 mkdir -p bench/results
 
 python gpu/check_gpu.py                       # stops here if PyTorch, Triton or the engine can't use the GPU
-pytest -q
+pytest -q -rs                                 # on a GPU every test runs on CPU and GPU; -rs lists any skip
+pytest -q -m gpu | tail -1 | grep -q " passed" || { echo "no GPU test passed"; exit 1; }
 python bench/attention.py --out bench/results/attention.json   # ref vs sdpa vs triton, one layer
 
 # 1. vLLM first: it reports how many KV-cache tokens fit. We give our engine the same number, so

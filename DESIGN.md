@@ -4,7 +4,7 @@ A small LLM inference server, written from scratch in Python/PyTorch, with a pag
 continuous batching, measured against vLLM on one GPU. The goal is not to beat vLLM. The goal is to
 build each piece vLLM is built from, measure what each piece buys, and be able to explain every line.
 
-Status (2026-12-13): M0 to M3 done and tested on CPU. M4 started: SDPA and Triton paged-attention backends written and tested on CPU (Triton via its interpreter); speed not measured yet. 37 tests.
+Status (2026-12-13): M0 to M3 done and tested on CPU. M4 started: SDPA and Triton paged-attention backends written and tested on CPU (Triton via its interpreter); speed not measured yet. 39 tests on CPU; with a GPU, 15 more run the engine and kernels on it against the CPU reference.
 
 ## 1. Architecture
 

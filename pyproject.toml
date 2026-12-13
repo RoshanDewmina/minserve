@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "minserve"
 version = "0.1.0"
@@ -9,5 +13,11 @@ dependencies = ["torch>=2.3", "transformers>=4.45"]
 server = ["fastapi", "uvicorn", "httpx"]
 dev = ["pytest", "fastapi", "uvicorn", "httpx"]
 
+# The repo root also holds bench/, gpu/ and tests/, so setuptools' automatic discovery refuses to
+# guess which folder is the package. Name it: minserve and its subpackages (minserve.kernels).
+[tool.setuptools.packages.find]
+include = ["minserve*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["gpu: needs a CUDA GPU; skipped (and listed with -rs) when there is none"]

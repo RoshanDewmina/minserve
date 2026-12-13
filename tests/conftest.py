@@ -8,8 +8,12 @@ import os
 import shutil
 
 # Triton kernels run in Triton's CPU interpreter when there is no NVIDIA GPU. The variable must be
-# set before anything imports triton (torch and transformers may), hence here at the very top.
-if shutil.which("nvidia-smi") is None:
+# set before anything imports triton (torch and transformers may), hence here at the very top, which
+# is also why the GPU check can't ask torch. /dev/dxg is the GPU device inside WSL2, where
+# nvidia-smi lives in /usr/lib/wsl/lib and may not be on PATH.
+HAS_NVIDIA = shutil.which("nvidia-smi") is not None or any(
+    os.path.exists(p) for p in ("/dev/nvidia0", "/dev/dxg", "/usr/lib/wsl/lib/nvidia-smi"))
+if not HAS_NVIDIA:
     os.environ.setdefault("TRITON_INTERPRET", "1")
 
 import pytest  # noqa: E402
@@ -36,6 +40,16 @@ def _build(kind: str, tie: bool):
         hf = Qwen2ForCausalLM(Qwen2Config(**TINY, tie_word_embeddings=tie))
     hf = hf.float().eval()
     return hf, CausalLM.from_hf_model(hf)
+
+
+CUDA = torch.cuda.is_available()
+requires_cuda = pytest.mark.skipif(not CUDA, reason="no CUDA GPU")
+
+
+@pytest.fixture(params=["cpu", pytest.param("cuda", marks=[pytest.mark.gpu, requires_cuda])])
+def device(request):
+    """Run a test once on the CPU and once on the GPU (skipped, and listed by -rs, without one)."""
+    return request.param
 
 
 @pytest.fixture(params=[("llama", False), ("qwen2", True)], ids=["llama", "qwen2-tied"])
