@@ -43,7 +43,9 @@ def run_minserve(args):
         model = CausalLM.from_pretrained(args.model, dtype=torch.float16, device=device)
     prompts, out_len = make_requests(args.num_requests, args.input_len, args.output_len, model.cfg.vocab_size)
 
-    if device == "cuda":
+    if args.num_blocks:
+        num_blocks = args.num_blocks
+    elif device == "cuda":
         free, _ = torch.cuda.mem_get_info()
         num_blocks = LLMEngine.num_blocks_for_memory(model, int(free * args.kv_fraction), args.block_size)
     else:
@@ -94,8 +96,9 @@ if __name__ == "__main__":
     ap.add_argument("--block-size", type=int, default=16)
     ap.add_argument("--max-num-seqs", type=int, default=128)
     ap.add_argument("--max-num-batched-tokens", type=int, default=4096)
+    ap.add_argument("--num-blocks", type=int, default=0, help="fix the KV cache size; 0 = from free memory")
     ap.add_argument("--kv-fraction", type=float, default=0.8, help="share of free GPU memory for KV blocks")
-    ap.add_argument("--vllm-gpu-util", type=float, default=0.9)
+    ap.add_argument("--vllm-gpu-util", type=float, default=0.75, help="lower on a GPU that also drives a display")
     ap.add_argument("--enforce-eager", action="store_true")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()

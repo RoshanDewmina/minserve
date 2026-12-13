@@ -117,14 +117,14 @@ Explain this:
 
 ### M4: make it fast enough to be worth measuring (GPU)
 The CPU reference path would lose to vLLM by 100x for reasons unrelated to the ideas. Swap in, one at a time, measuring each:
-1. Attention backend that reads the paged cache in place: FlashInfer's paged decode/prefill wrappers (any page size), or FlashAttention's `flash_attn_with_kvcache(..., block_table=...)` (upstream versions I know of require large pages, 256 tokens; to check before choosing). Our `attention_ref` stays as the test oracle.
+1. Attention backend. The target GPU is an RTX 5070 (sm_120), where FlashAttention was reported unsupported in early 2026, so: first PyTorch SDPA per sequence over the gathered context (a quick win, works everywhere), then our own Triton paged-attention kernel that reads blocks in place (what vLLM's `TRITON_ATTN` backend does on these cards). Our `attention_ref` stays as the test oracle.
 2. Batched sampling on the GPU (one kernel for the batch instead of a Python loop).
 3. CUDA graphs for decode steps at fixed batch sizes (removes Python and launch overhead, which dominates small decode steps).
 4. The 4-bit Triton kernel in place of the fp16 linears (see `KERNEL_INTERFACE.md`).
 
 Explain this: kernel launch overhead and why CUDA graphs need fixed shapes; what FlashAttention does differently (tiling, online softmax, no T x S matrix in memory).
 
-### M5: evaluation vs vLLM (GPU, needs your yes to rent)
+### M5: evaluation vs vLLM (on your RTX 5070)
 See section 4.
 
 ### Stretch (only if time)
@@ -150,11 +150,11 @@ Report p50, p90 and p99 for latencies, never just the mean: tail latency is what
 
 ## 4. Evaluation plan vs vLLM
 
-- Hardware: one RTX 4090 24 GB on RunPod (about US$0.89/h when checked 13 Dec; ~60-80 GPU hours estimated for both projects, US$25-70). Rental waits for your yes. Develop on CPU; rent only for M4/M5.
-- Model: Qwen2.5-1.5B-Instruct in fp16 (ungated download, GQA, fits with plenty of KV room). Optional second point: Qwen2.5-7B (needs the 4-bit kernel to leave cache room on 24 GB).
+- Hardware: your own RTX 5070, 12 GB, on your PC (WSL2 on Windows or Linux). No rental. Setup: `gpu/SETUP.md`.
+- Model: Qwen2.5-1.5B-Instruct in fp16 (3.1 GB, ungated, GQA). Optional second point: Qwen2.5-3B. 7B only with the 4-bit kernel.
 - Workload: fixed-seed synthetic prompts (input 512, output 128 and input 1024, output 256), plus a ShareGPT-shaped length mix. `ignore_eos` on both engines.
 - Sweep: request rate 1, 2, 4, 8, 16, inf (all at once) req/s; 500 requests per point; 2 repeats.
-- Fairness: same dtype, same max_num_seqs and max_num_batched_tokens, same KV memory budget (`gpu_memory_utilization` matched to our block count), prefix caching off in both. Report vLLM twice: default, and `--enforce-eager` (no CUDA graphs) to show how much of the gap is graphs vs everything else.
+- Fairness: same dtype, same max_num_seqs and max_num_batched_tokens, same KV cache capacity in tokens (setup.sh reads vLLM's and passes it to ours with `--num-blocks`), prefix caching off in both. Report vLLM twice: default, and `--enforce-eager` (no CUDA graphs) to show how much of the gap is graphs vs everything else.
 - Ablations of our own engine (this is the part that shows understanding): naive M0 vs M1 vs M2 vs each M4 step, same workload. Each row answers "what did that idea buy".
 - Deliverables: `bench/results/*.json`, one plot per metric vs request rate, a results table in the README.
 
@@ -177,4 +177,4 @@ decode (memory-bound, 4x fewer weight bytes), little gain or a loss in prefill (
 ## 7. Open decisions
 
 - GitHub repository: name, and public or private. Not created yet.
-- GPU rental: waits for your yes (M4).
+- GPU: your RTX 5070 locally; this cloud session can't reach it, so runs happen on your PC (yourself, or Claude Code in WSL).

@@ -35,4 +35,6 @@ def sample(logits: torch.Tensor, params: SamplingParams, generator: torch.Genera
         drop = (cum - torch.softmax(sorted_logits, dim=-1)) >= params.top_p
         logits[idx[drop]] = float("-inf")
     probs = torch.softmax(logits, dim=-1)
+    if generator is not None and generator.device != probs.device:
+        probs = probs.cpu()  # a request's seeded generator lives on the CPU; sample where it lives
     return int(torch.multinomial(probs, 1, generator=generator))

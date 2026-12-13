@@ -222,6 +222,7 @@ def main():
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--block-size", type=int, default=16)
     ap.add_argument("--kv-fraction", type=float, default=0.8)
+    ap.add_argument("--num-blocks", type=int, default=0, help="fix the KV cache size (to match vLLM's); 0 = from free memory")
     ap.add_argument("--max-num-seqs", type=int, default=128)
     ap.add_argument("--max-num-batched-tokens", type=int, default=4096)
     args = ap.parse_args()
@@ -230,7 +231,9 @@ def main():
     dtype = torch.float16 if device == "cuda" else torch.float32
     model = CausalLM.from_pretrained(args.model, dtype=dtype, device=device)
     tokenizer = AutoTokenizer.from_pretrained(args.model)
-    if device == "cuda":
+    if args.num_blocks:
+        num_blocks = args.num_blocks
+    elif device == "cuda":
         free, _ = torch.cuda.mem_get_info()
         num_blocks = LLMEngine.num_blocks_for_memory(model, int(free * args.kv_fraction), args.block_size)
     else:

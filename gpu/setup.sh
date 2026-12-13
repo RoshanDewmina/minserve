@@ -1,34 +1,44 @@
 #!/usr/bin/env bash
-# Run on a fresh RunPod (or similar) RTX 4090 box with a PyTorch CUDA image.
-# Nothing here runs until you have rented the machine yourself.
+# Benchmarks on one local GPU (planned: RTX 5070, 12 GB). Run from the repo root, inside WSL2 Ubuntu
+# on Windows or directly on Linux. See gpu/SETUP.md first. Close games and other GPU apps before running.
 set -euo pipefail
 
-pip install -e ".[dev]"
-pip install vllm            # pulls its own pinned torch; install it in a separate venv if versions clash
-
-python -c "import torch; print(torch.__version__, torch.cuda.get_device_name(0))"
-pytest -q                   # the CPU tests should still pass on the GPU box
-
-MODEL=${MODEL:-Qwen/Qwen2.5-1.5B-Instruct}
+MODEL=${MODEL:-Qwen/Qwen2.5-1.5B-Instruct}   # 3.1 GB of fp16 weights; leaves room for KV cache on 12 GB
+GPU_UTIL=${GPU_UTIL:-0.75}                    # share of GPU memory vLLM may take; Windows keeps some for the display
+N=${N:-300}                                   # requests per load point
+VLLM=${VLLM:-vllm}                            # e.g. VLLM=~/.venv-vllm/bin/vllm if vLLM has its own venv
 mkdir -p bench/results
-# 1. smoke test: small run of each engine
-python bench/offline.py --engine minserve --model "$MODEL" --num-requests 16 --output-len 32
-python bench/offline.py --engine vllm     --model "$MODEL" --num-requests 16 --output-len 32
-# 2. offline throughput, same workload for both
-python bench/offline.py --engine minserve --model "$MODEL" --out bench/results/offline_minserve.json
-python bench/offline.py --engine vllm     --model "$MODEL" --out bench/results/offline_vllm.json
-python bench/offline.py --engine vllm     --model "$MODEL" --enforce-eager --out bench/results/offline_vllm_eager.json
 
-# 3. online sweep: same load generator against each server, one at a time on the same GPU
+python gpu/check_gpu.py                       # stops here if PyTorch, Triton or the engine can't use the GPU
+pytest -q
+
+# 1. vLLM first: it reports how many KV-cache tokens fit. We give our engine the same number, so
+#    the comparison is at equal KV memory, not "whoever grabbed more memory wins".
+"$VLLM" serve "$MODEL" --port 8001 --dtype float16 --no-enable-prefix-caching \
+  --gpu-memory-utilization "$GPU_UTIL" --max-num-seqs 128 --max-num-batched-tokens 4096 \
+  > bench/results/vllm_server.log 2>&1 & VPID=$!
+until curl -sf localhost:8001/health > /dev/null; do
+  kill -0 $VPID 2>/dev/null || { echo "vLLM exited, see bench/results/vllm_server.log"; exit 1; }; sleep 5
+done
+KV_TOKENS=$(grep -oP 'GPU KV cache size: \K[0-9,]+' bench/results/vllm_server.log | tr -d , | head -1 || true)
+echo "vLLM KV cache: ${KV_TOKENS:-unknown} tokens"
+
 sweep () {  # $1 = label, $2 = port
-  until curl -sf "localhost:$2/health" > /dev/null || curl -sf "localhost:$2/v1/models" > /dev/null; do sleep 5; done
   for rate in 1 2 4 8 16 inf; do
-    python bench/load.py --url "http://localhost:$2" --model "$MODEL" --num-requests 500 \
+    python bench/load.py --url "http://localhost:$2" --model "$MODEL" --num-requests "$N" \
       --request-rate "$rate" --input-len 512 --output-len 128 --out "bench/results/online_$1_r$rate.json"
   done
 }
-python -m minserve.server --model "$MODEL" --port 8000 & PID=$!
-sweep minserve 8000; kill $PID; wait $PID || true
-vllm serve "$MODEL" --port 8001 --dtype float16 --no-enable-prefix-caching \
-  --max-num-seqs 128 --max-num-batched-tokens 4096 & PID=$!
-sweep vllm 8001; kill $PID; wait $PID || true
+sweep vllm 8001
+kill $VPID; wait $VPID || true
+
+# 2. our engine with the same KV capacity
+BLOCKS_ARG=()
+if [ -n "${KV_TOKENS:-}" ]; then BLOCKS_ARG=(--num-blocks $((KV_TOKENS / 16))); fi
+python -m minserve.server --model "$MODEL" --port 8000 "${BLOCKS_ARG[@]}" > bench/results/minserve_server.log 2>&1 & MPID=$!
+until curl -sf localhost:8000/health > /dev/null; do
+  kill -0 $MPID 2>/dev/null || { echo "minserve exited, see bench/results/minserve_server.log"; exit 1; }; sleep 5
+done
+sweep minserve 8000
+kill $MPID; wait $MPID || true
+echo "Results in bench/results/"
