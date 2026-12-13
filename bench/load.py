@@ -70,13 +70,23 @@ async def run(args) -> dict:
         async with sem:
             return await one_request(client, args.url, payload)
 
+    def payload(prompt, max_tokens):
+        # Greedy with every other sampling knob neutral, sent explicitly: a server may otherwise
+        # apply defaults from the model's generation_config.json (Qwen2.5-Instruct asks for a
+        # repetition penalty of 1.05, which minserve doesn't implement).
+        return {"model": args.model, "prompt": prompt, "max_tokens": max_tokens, "temperature": 0.0,
+                "top_p": 1.0, "repetition_penalty": 1.0, "ignore_eos": True, "stream": True}
+
     async with httpx.AsyncClient(timeout=httpx.Timeout(None), limits=limits) as client:
+        if args.warmup:
+            # Not timed: first requests pay one-off costs (Triton compiling kernels, CUDA allocator
+            # growing, cuBLAS picking algorithms) that say nothing about steady-state serving.
+            warm = make_prompts(args.warmup, args.input_len, args.seed + 999, high=args.token_high)
+            await asyncio.gather(*(one_request(client, args.url, payload(p, 16)) for p in warm))
         tasks = []
         t0 = time.perf_counter()
         for p in prompts:
-            payload = {"model": args.model, "prompt": p, "max_tokens": args.output_len,
-                       "temperature": 0.0, "ignore_eos": True, "stream": True}
-            tasks.append(asyncio.create_task(guarded(client, payload)))
+            tasks.append(asyncio.create_task(guarded(client, payload(p, args.output_len))))
             if args.request_rate != float("inf"):
                 await asyncio.sleep(rng.expovariate(args.request_rate))  # Poisson process gaps
         records = await asyncio.gather(*tasks)
@@ -97,6 +107,7 @@ def main(argv=None):
     ap.add_argument("--input-len", type=int, default=512)
     ap.add_argument("--output-len", type=int, default=128)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--warmup", type=int, default=8, help="untimed requests sent first, all at once")
     ap.add_argument("--token-high", type=int, default=20000, help="prompt token ids are drawn below this (must be < vocab size)")
     ap.add_argument("--slo-ttft", type=float, default=1.0, help="seconds, for goodput")
     ap.add_argument("--slo-tpot", type=float, default=0.05, help="seconds, for goodput")

@@ -14,8 +14,19 @@ pytest -q -rs                                 # on a GPU every test runs on CPU 
 pytest -q -m gpu | tail -1 | grep -q " passed" || { echo "no GPU test passed"; exit 1; }
 python bench/attention.py --out bench/results/attention.json   # ref vs sdpa vs triton, one layer
 
+sweep () {  # $1 = label, $2 = port
+  for rate in 1 2 4 8 16 inf; do
+    python bench/load.py --url "http://localhost:$2" --model "$MODEL" --num-requests "$N" \
+      --request-rate "$rate" --input-len 512 --output-len 128 --out "bench/results/online_$1_r$rate.json"
+  done
+}
+
+# SKIP_VLLM=1 KV_TOKENS=200727 reruns only minserve, reusing an earlier vLLM sweep and its KV size.
+if [ -z "${SKIP_VLLM:-}" ]; then
 # 1. vLLM first: it reports how many KV-cache tokens fit. We give our engine the same number, so
 #    the comparison is at equal KV memory, not "whoever grabbed more memory wins".
+# vLLM applies the model's own sampling defaults (Qwen2.5-Instruct: repetition penalty 1.05) unless a
+# request overrides them; load.py sends neutral values so both engines do plain greedy decoding.
 "$VLLM" serve "$MODEL" --port 8001 --dtype float16 --no-enable-prefix-caching \
   --gpu-memory-utilization "$GPU_UTIL" --max-num-seqs 128 --max-num-batched-tokens 4096 \
   > bench/results/vllm_server.log 2>&1 & VPID=$!
@@ -37,14 +48,10 @@ print(int($KV_GIB * 2**30 // (2 * c.num_hidden_layers * c.num_key_value_heads * 
 fi
 echo "vLLM KV cache: ${KV_TOKENS:-unknown} tokens"
 
-sweep () {  # $1 = label, $2 = port
-  for rate in 1 2 4 8 16 inf; do
-    python bench/load.py --url "http://localhost:$2" --model "$MODEL" --num-requests "$N" \
-      --request-rate "$rate" --input-len 512 --output-len 128 --out "bench/results/online_$1_r$rate.json"
-  done
-}
 sweep vllm 8001
 kill $VPID; wait $VPID || true
+
+fi
 
 # 2. our engine with the same KV capacity
 BLOCKS_ARG=()
