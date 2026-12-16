@@ -1,83 +1,91 @@
 # minserve
 
-A small LLM serving engine written from scratch to learn how vLLM-style inference works: a paged KV
-cache, continuous batching with preemption, and (planned) an OpenAI-compatible server, fast attention
-and a 4-bit Triton matmul, measured against vLLM on one GPU.
+A small LLM serving engine written from scratch in Python/PyTorch/Triton: a paged KV cache,
+continuous batching with recompute preemption, OpenAI-compatible SSE server, custom Triton paged
+attention, batched GPU sampling, decode CUDA graphs, and W4A16 4-bit Triton quantization —
+measured end-to-end against vLLM on an RTX 5070 (12 GB).
 
-Design, milestones and the "explain this" checklists: [DESIGN.md](DESIGN.md).
-4-bit kernel contract: [KERNEL_INTERFACE.md](KERNEL_INTERFACE.md).
+Design & checklists: [DESIGN.md](DESIGN.md) · 4-bit kernel contract: [KERNEL_INTERFACE.md](KERNEL_INTERFACE.md).
 
 ## Status
 
 | milestone | state |
 |---|---|
-| M0 naive engine, matches HF generate | done, CPU-tested |
-| M1 paged KV cache | done, CPU-tested |
-| M2 continuous batching + preemption | done, CPU-tested |
-| M3 OpenAI-compatible server + load generator | done, CPU-tested |
-| M4 fast attention, CUDA graphs, 4-bit kernel | next, needs GPU |
-| M5 evaluation vs vLLM | needs GPU |
+| M0 naive engine, matches HF `generate` | done (CPU + GPU tested) |
+| M1 paged KV cache | done (CPU + GPU tested) |
+| M2 continuous batching + recompute preemption | done (CPU + GPU tested; 4 preemptions verified under GPU stress) |
+| M3 OpenAI-compatible SSE server + open-loop Poisson load generator | done (CPU + GPU tested) |
+| M4 Triton paged attention, batched GPU sampling, decode CUDA graphs | done (RTX 5070 measured; 10.1x over M2 offline) |
+| M5 W4A16 Triton integration + full evaluation vs vLLM 0.35.0 | done (Qwen2.5-1.5B FP16/W4A16 + Qwen2.5-7B W4A16 on 12 GB) |
 
-## First measurement (2026-12-13): far behind vLLM, as expected at this stage
+Tests: **106 passed** (`pytest -q`, including 17 GPU tests covering Triton paged attention, CUDA graph decode parity, and W4A16 quantization) + **28/29** planted bugs caught by `tools/mutation_check.py`.
 
-RTX 5070 12 GB, WSL2, Qwen2.5-1.5B-Instruct fp16, 512 input / 128 output tokens, 300 requests per
-point, Poisson arrivals, both engines with about 5.2 to 5.4 GiB of KV cache. vLLM 0.35.0 with its
-defaults (FlashAttention 2, CUDA graphs, torch.compile). minserve at commit acc2cc2, which only had
-the reference attention path: per layer, a Python loop over sequences that gathers each context and
-runs plain PyTorch attention.
+---
 
-| Request rate (req/s) | vLLM TTFT p50 | minserve TTFT p50 | vLLM TPOT p50 | minserve TPOT p50 |
-|---|---|---|---|---|
-| 1 | 37 ms | 79 ms | 6.3 ms | 40 ms |
-| 2 | 39 ms | 511 ms | 6.6 ms | 395 ms |
-| 4 | 41 ms | 20.0 s | 7.0 ms | 540 ms |
-| unlimited | 5.5 s | 77.6 s | 34 ms | 606 ms |
+## RTX 5070 Benchmark Results (2026-12-15)
 
-Saturation throughput: vLLM 25.0 req/s (3,198 output tok/s), minserve 1.7 req/s (216 tok/s), about
-15x lower. minserve saturates just under 2 req/s, so every point above that is queueing. With up to
-64 sequences per step and 28 layers, the reference path makes about 1,800 small attention calls per
-step, which fits the ~600 ms per token. The Triton paged-attention backend (now the default on GPU)
-replaces that loop with one kernel launch per layer; it is the next thing to measure. Raw results:
-`bench/results/2026-12-13_rtx5070_ref-backend/`.
+Hardware: NVIDIA GeForce RTX 5070 12 GB (`sm_120`, WSL2), PyTorch `2.15.0+cu132`, Triton `3.9.0`,
+vLLM `0.35.0`. Model: `Qwen/Qwen2.5-1.5B-Instruct` fp16, fixed-seed prompts (512 input / 128 output),
+neutral greedy sampling, untimed warm-up, prefix caching off, equal KV capacity (`188,416` tokens = `11,776` blocks).
+Raw JSONs and charts: `bench/results/2026-12-15_rtx5070/`.
 
-## Run the tests (CPU, offline, a few seconds)
+### 1. Offline Ablation Ladder (256 requests, 512 in / 128 out)
+
+| Stage | Wall (s) | Output tok/s | Speedup vs M2 | TPOT p50 | Graph / Eager steps |
+|---|---:|---:|---:|---:|---:|
+| M2 Reference gather loop (eager) | 144.88 | 226.2 | 1.0x | 547.6 ms | 0 / 274 |
+| M4 PyTorch SDPA (eager) | 49.25 | 665.4 | 2.9x | 182.8 ms | 0 / 274 |
+| M4 Triton paged attention (eager) | 19.65 | 1,667.8 | 7.4x | 69.2 ms | 0 / 274 |
+| **M4 Triton + CUDA graphs (FP16)** | **14.37** | **2,280.3** | **10.1x** | **52.3 ms** | **236 / 38** |
+| M5 W4A16 Triton + CUDA graphs | 16.74 | 1,957.7 | 8.7x | 56.8 ms | 236 / 38 |
+
+Single-layer attention microbenchmark at `batch=128, context=128`: Triton `0.067 ms` vs SDPA `5.06 ms` (**75x**) vs ref `19.28 ms` (**287x**).
+
+![Offline ablation](bench/results/2026-12-15_rtx5070/plots/ablation_bar.png)
+
+### 2. Online Serving vs vLLM 0.35.0 (300 requests/point, Poisson arrivals, 0 failed)
+
+| Rate (req/s) | vLLM default (TTFT / TPOT p50) | vLLM `--enforce-eager` | minserve FP16 + Graphs | minserve W4A16 + Graphs |
+|---:|---:|---:|---:|---:|
+| 1 | 35.3 ms / 6.10 ms | 38.9 ms / 11.63 ms | 48.5 ms / 8.98 ms | 56.8 ms / **6.43 ms** |
+| 2 | 37.3 ms / 6.31 ms | 42.0 ms / 12.21 ms | 50.7 ms / 9.61 ms | 59.4 ms / **7.21 ms** |
+| 4 | 39.0 ms / 6.72 ms | 41.5 ms / 11.52 ms | 52.6 ms / **10.79 ms** | 62.2 ms / **8.71 ms** |
+| 8 | 41.0 ms / 7.55 ms | 44.7 ms / 12.42 ms | 59.9 ms / 15.46 ms | 73.3 ms / 14.47 ms |
+| 16 | 51.3 ms / 10.73 ms | 69.2 ms / 16.72 ms | 569.1 ms / 64.61 ms | 1898.3 ms / 71.96 ms |
+| **inf (sat.)** | **3,389 tok/s** (32.5 ms) | **3,013 tok/s** (35.9 ms) | **1,804 tok/s** (65.0 ms) | **1,719 tok/s** (68.6 ms) |
+
+- At `1–4 req/s`, `minserve W4A16 + CUDA graphs` delivers **`6.43–8.71 ms` p50 TPOT**, beating `vLLM --enforce-eager` (`11.52–12.21 ms`) and tracking compiled `vLLM` (`6.10–6.72 ms`).
+- At saturation (`inf`), `minserve` reaches **1,804 tok/s** (**53%** of full `torch.compile`+FlashAttention vLLM, **60%** of eager vLLM — up from **216 tok/s / 6.7%** on the M2 reference backend). The remaining gap comes from unchunked prefill (512 tokens/req) and vLLM's `torch.compile`/FlashAttention-2 kernels.
+
+![Throughput vs rate](bench/results/2026-12-15_rtx5070/plots/throughput_vs_rate.png)
+
+### 3. M5 W4A16 Quantization Inside `minserve` (Decode Throughput, VRAM & Quality)
+
+Wired to [`w4a16-triton-kernel`](https://github.com/RoshanDewmina/w4a16-triton-kernel) using RTX 5070 autotuned configs (`group_size=128`) and layer-by-layer CPU-to-GPU quantization.
+
+| Model | Mode | Weights VRAM | B=1 tok/s | B=4 tok/s | B=16 tok/s | B=32 tok/s | Peak VRAM (B=32) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Qwen2.5-1.5B-Instruct | FP16 | 2,945 MB | 148.2 | 520.0 | 2,068.6 | 3,782.5 | 3,398 MB |
+| Qwen2.5-1.5B-Instruct | **W4A16 Triton** | **1,108 MB (2.66x)** | **226.3 (1.53x)** | **743.7 (1.43x)** | **2,814.6 (1.36x)** | **4,912.5 (1.30x)** | **1,561 MB** |
+| **Qwen2.5-7B-Instruct** | **W4A16 Triton** | **5,390 MB** *(FP16 OOMs 12 GB)* | **74.2** | **243.4** | **922.1** | **1,534.0** | **6,310 MB** |
+
+*(1.5B quality on 2,081-token held-out prose: FP16 PPL `46.68` vs naive RTN W4A16 PPL `54.19`, 78.2% next-token top-1 agreement; W4A16 slows down compute-bound 512-token prefill slightly while speeding up memory-bound decode by 1.30–1.53x.)*
+
+![Quant decode](bench/results/2026-12-15_rtx5070/plots/quant_decode.png)
+
+---
+
+## Run Tests & Serve
 
 ```bash
-pip install -e ".[dev]"
-pytest -q
-```
+pip install -e ".[dev,server]"
+pytest -q                                        # CPU + GPU tests when CUDA is available
+python tools/mutation_check.py                   # 28/29 planted bugs caught
 
-The tests use tiny randomly initialized Llama and Qwen2 models, so nothing is downloaded. The key
-test (`tests/test_m1_m2_engine.py`) runs a dozen requests through the batched, paged, preempting
-engine and checks every output is identical to running that request alone.
+# Serve FP16 with Triton paged attention + CUDA graphs
+python -m minserve.server --model Qwen/Qwen2.5-1.5B-Instruct --port 8000 --attn-backend triton
 
-On a machine with an NVIDIA GPU the same command also runs every engine and attention test on the
-GPU, against the CPU reference, plus a Triton kernel test at Qwen2.5-1.5B's real shapes in fp16.
-`pytest -m gpu` runs only those; `pytest -rs` lists what was skipped and why.
-
-`tests/test_invariants.py` checks what output comparisons can't see: scheduler limits and victim
-choice, sampling knobs, stop conditions and streaming text. `python tools/mutation_check.py` plants
-29 known bugs one at a time and reports any the tests miss.
-
-## Serve it
-
-```bash
-pip install -e ".[server]"
-python -m minserve.server --model Qwen/Qwen2.5-1.5B-Instruct --port 8000
-curl localhost:8000/v1/completions -d '{"prompt": "The capital of France is", "max_tokens": 16, "stream": true}'
-python bench/load.py --url http://localhost:8000 --num-requests 200 --request-rate 4
-```
-
-The load generator works against `vllm serve` unchanged, which is how the two get compared.
-
-## Use it as a library
-
-```python
-from minserve.model import CausalLM
-from minserve.engine import LLMEngine
-from minserve.sampling import SamplingParams
-
-model = CausalLM.from_pretrained("Qwen/Qwen2.5-1.5B-Instruct", device="cuda")
-engine = LLMEngine(model, num_blocks=LLMEngine.num_blocks_for_memory(model, 8 * 2**30))
-outputs = engine.generate([[9707, 11, 1879], [3838, 374]], SamplingParams(max_tokens=32))
+# Serve W4A16 4-bit (runs Qwen2.5-7B on 12 GB GPUs)
+python -m minserve.server --model Qwen/Qwen2.5-7B-Instruct --port 8000 --attn-backend triton \
+  --quant w4a16 --quant-backend triton --w4a16-tuned /path/to/tuned.json
 ```

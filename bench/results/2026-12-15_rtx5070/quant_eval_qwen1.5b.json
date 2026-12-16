@@ -1,0 +1,117 @@
+{
+  "model": "Qwen/Qwen2.5-1.5B-Instruct",
+  "device": "cuda",
+  "gpu_name": "NVIDIA GeForce RTX 5070",
+  "calibration_source": "bundled-prose",
+  "calibration_tokens": 2081,
+  "quant_backend": "triton",
+  "w4a16_tuned": "/home/roshan/projects/w4a16_tuned_5070.json",
+  "group_size": 128,
+  "attn_backend": "triton",
+  "enforce_eager": false,
+  "batch_sizes": [
+    1,
+    4,
+    16,
+    32
+  ],
+  "modes": {
+    "fp16": {
+      "device": "cuda",
+      "weights_vram_mb": 2945.2763671875,
+      "perplexity": 46.67565235970637,
+      "decode": [
+        {
+          "batch_size": 1,
+          "prompt_len": 128,
+          "decode_steps": 64,
+          "decode_tok_s": 148.15006998380002,
+          "step_ms": 6.749912437499006,
+          "peak_vram_mb": 2993.0517578125,
+          "cuda_graph_steps": 64
+        },
+        {
+          "batch_size": 4,
+          "prompt_len": 128,
+          "decode_steps": 64,
+          "decode_tok_s": 520.0424196165222,
+          "step_ms": 7.691680234373166,
+          "peak_vram_mb": 3030.7998046875,
+          "cuda_graph_steps": 64
+        },
+        {
+          "batch_size": 16,
+          "prompt_len": 128,
+          "decode_steps": 64,
+          "decode_tok_s": 2068.5946386178707,
+          "step_ms": 7.7347198437536235,
+          "peak_vram_mb": 3177.64404296875,
+          "cuda_graph_steps": 64
+        },
+        {
+          "batch_size": 32,
+          "prompt_len": 128,
+          "decode_steps": 64,
+          "decode_tok_s": 3782.5480921704934,
+          "step_ms": 8.459905656252431,
+          "peak_vram_mb": 3397.97216796875,
+          "cuda_graph_steps": 64
+        }
+      ]
+    },
+    "w4a16": {
+      "device": "cuda",
+      "weights_vram_mb": 1107.9990234375,
+      "perplexity": 54.19390292944595,
+      "decode": [
+        {
+          "batch_size": 1,
+          "prompt_len": 128,
+          "decode_steps": 64,
+          "decode_tok_s": 226.29705427365292,
+          "step_ms": 4.4189704687482845,
+          "peak_vram_mb": 1150.8779296875,
+          "cuda_graph_steps": 64
+        },
+        {
+          "batch_size": 4,
+          "prompt_len": 128,
+          "decode_steps": 64,
+          "decode_tok_s": 743.6861553790197,
+          "step_ms": 5.378612968748087,
+          "peak_vram_mb": 1172.7822265625,
+          "cuda_graph_steps": 64
+        },
+        {
+          "batch_size": 16,
+          "prompt_len": 128,
+          "decode_steps": 64,
+          "decode_tok_s": 2814.585290922047,
+          "step_ms": 5.684674062500505,
+          "peak_vram_mb": 1340.36669921875,
+          "cuda_graph_steps": 64
+        },
+        {
+          "batch_size": 32,
+          "prompt_len": 128,
+          "decode_steps": 64,
+          "decode_tok_s": 4912.490588518654,
+          "step_ms": 6.514007390627796,
+          "peak_vram_mb": 1560.69482421875,
+          "cuda_graph_steps": 64
+        }
+      ]
+    }
+  },
+  "comparison": {
+    "ppl_delta": 7.518250569739578,
+    "ppl_rel_pct": 16.10743543935949,
+    "next_token_top1_match": 0.7823359073359073,
+    "greedy": {
+      "token_match_rate": 0.3046875,
+      "exact_seq_matches": 0,
+      "num_seqs": 8,
+      "mean_first_divergence_step": 8.0
+    }
+  }
+}

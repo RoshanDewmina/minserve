@@ -1,0 +1,63 @@
+{
+  "model": "Qwen/Qwen2.5-7B-Instruct",
+  "device": "cuda",
+  "gpu_name": "NVIDIA GeForce RTX 5070",
+  "calibration_source": "bundled-prose",
+  "calibration_tokens": 2081,
+  "quant_backend": "triton",
+  "w4a16_tuned": "/home/roshan/projects/w4a16_tuned_5070.json",
+  "group_size": 128,
+  "attn_backend": "triton",
+  "enforce_eager": false,
+  "batch_sizes": [
+    1,
+    4,
+    16,
+    32
+  ],
+  "modes": {
+    "w4a16": {
+      "device": "cuda",
+      "weights_vram_mb": 5389.5029296875,
+      "perplexity": 36.995888251487756,
+      "decode": [
+        {
+          "batch_size": 1,
+          "prompt_len": 128,
+          "decode_steps": 64,
+          "decode_tok_s": 74.20363026307568,
+          "step_ms": 13.476429609369234,
+          "peak_vram_mb": 5443.26123046875,
+          "cuda_graph_steps": 64
+        },
+        {
+          "batch_size": 4,
+          "prompt_len": 128,
+          "decode_steps": 64,
+          "decode_tok_s": 243.40264429962556,
+          "step_ms": 16.43367520311756,
+          "peak_vram_mb": 5511.4716796875,
+          "cuda_graph_steps": 64
+        },
+        {
+          "batch_size": 16,
+          "prompt_len": 128,
+          "decode_steps": 64,
+          "decode_tok_s": 922.0619426139208,
+          "step_ms": 17.352413390625543,
+          "peak_vram_mb": 5853.75341796875,
+          "cuda_graph_steps": 64
+        },
+        {
+          "batch_size": 32,
+          "prompt_len": 128,
+          "decode_steps": 64,
+          "decode_tok_s": 1533.954080308098,
+          "step_ms": 20.861119906257386,
+          "peak_vram_mb": 6310.27685546875,
+          "cuda_graph_steps": 64
+        }
+      ]
+    }
+  }
+}
