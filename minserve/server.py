@@ -235,14 +235,7 @@ def build_app(engine: LLMEngine, tokenizer=None, model_name: str = "minserve") -
     return app
 
 
-def main():
-    import torch
-    import uvicorn
-    from transformers import AutoTokenizer
-
-    from .model import CausalLM
-    from .scheduler import SchedulerConfig
-
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--port", type=int, default=8000)
@@ -253,11 +246,43 @@ def main():
     ap.add_argument("--num-blocks", type=int, default=0, help="fix the KV cache size (to match vLLM's); 0 = from free memory")
     ap.add_argument("--max-num-seqs", type=int, default=128)
     ap.add_argument("--max-num-batched-tokens", type=int, default=4096)
-    args = ap.parse_args()
+    ap.add_argument("--enforce-eager", action="store_true",
+                    help="disable CUDA graph capture/replay for decode steps")
+    ap.add_argument("--quant", choices=["none", "w4a16"], default="none",
+                    help="weight quantization mode")
+    ap.add_argument("--quant-backend", choices=["triton", "ref"], default=None,
+                    help="W4A16 matmul backend (default: triton on GPU, ref on CPU)")
+    ap.add_argument("--w4a16-tuned", default=None,
+                    help="path to tuned W4A16 config JSON (falls back to W4A16_TUNED env var)")
+    ap.add_argument("--group-size", type=int, default=128, help="W4A16 quantization group size")
+    return ap
+
+
+def load_model_for_server(args, device: str, dtype):
+    from .model import CausalLM
+    from .quant import load_quantized_model
+
+    if args.quant == "w4a16":
+        q_backend = args.quant_backend or ("triton" if device == "cuda" else "ref")
+        return load_quantized_model(
+            args.model, dtype=dtype, device=device, group_size=args.group_size,
+            backend=q_backend, tuned_table=args.w4a16_tuned,
+        )
+    return CausalLM.from_pretrained(args.model, dtype=dtype, device=device)
+
+
+def main():
+    import torch
+    import uvicorn
+    from transformers import AutoTokenizer
+
+    from .scheduler import SchedulerConfig
+
+    args = build_arg_parser().parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = torch.float16 if device == "cuda" else torch.float32
-    model = CausalLM.from_pretrained(args.model, dtype=dtype, device=device)
+    model = load_model_for_server(args, device, dtype)
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     if args.num_blocks:
         num_blocks = args.num_blocks
@@ -266,11 +291,17 @@ def main():
         num_blocks = LLMEngine.num_blocks_for_memory(model, int(free * args.kv_fraction), args.block_size)
     else:
         num_blocks = 2048
+    attn_backend = args.attn_backend or ("triton" if device == "cuda" else "ref")
     engine = LLMEngine(model, num_blocks, args.block_size,
                        SchedulerConfig(args.max_num_seqs, args.max_num_batched_tokens),
                        eos_token_id=tokenizer.eos_token_id,
-                       attn_backend=args.attn_backend or ("triton" if device == "cuda" else "ref"))
-    print(f"KV cache: {num_blocks} blocks x {args.block_size} tokens = {num_blocks * args.block_size} token slots")
+                       attn_backend=attn_backend,
+                       enforce_eager=args.enforce_eager)
+    engine.capture_graphs()
+    print(
+        f"KV cache: {num_blocks} blocks x {args.block_size} tokens = {num_blocks * args.block_size} token slots | "
+        f"attn={attn_backend} quant={args.quant} cuda_graphs={engine.use_cuda_graph}"
+    )
     uvicorn.run(build_app(engine, tokenizer, args.model), host="0.0.0.0", port=args.port)
 
 

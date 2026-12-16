@@ -38,9 +38,21 @@ def run_minserve(args):
         hf = LlamaForCausalLM(LlamaConfig(vocab_size=512, hidden_size=128, intermediate_size=256,
                                           num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2))
         model, device = CausalLM.from_hf_model(hf.float().eval()), "cpu"
+        if args.quant == "w4a16":
+            from minserve.quant import quantize_model
+            q_backend = args.quant_backend or "ref"
+            quantize_model(model, group_size=args.group_size, backend=q_backend, tuned_table=args.w4a16_tuned)
     else:
         device = "cuda"
-        model = CausalLM.from_pretrained(args.model, dtype=torch.float16, device=device)
+        if args.quant == "w4a16":
+            from minserve.quant import load_quantized_model
+            q_backend = args.quant_backend or "triton"
+            model = load_quantized_model(
+                args.model, dtype=torch.float16, device=device, group_size=args.group_size,
+                backend=q_backend, tuned_table=args.w4a16_tuned,
+            )
+        else:
+            model = CausalLM.from_pretrained(args.model, dtype=torch.float16, device=device)
     prompts, out_len = make_requests(args.num_requests, args.input_len, args.output_len, model.cfg.vocab_size)
 
     if args.num_blocks:
@@ -52,7 +64,9 @@ def run_minserve(args):
         num_blocks = 4096
     engine = LLMEngine(model, num_blocks, args.block_size,
                        SchedulerConfig(args.max_num_seqs, args.max_num_batched_tokens),
-                       attn_backend=args.attn_backend or ("triton" if device == "cuda" else "ref"))
+                       attn_backend=args.attn_backend or ("triton" if device == "cuda" else "ref"),
+                       enforce_eager=args.enforce_eager)
+    engine.capture_graphs()
     params = SamplingParams(max_tokens=out_len, temperature=0.0, ignore_eos=True)
     t0 = time.perf_counter()
     ids = [engine.add_request(p, params) for p in prompts]
@@ -67,6 +81,7 @@ def run_minserve(args):
     return dict(wall_s=wall, num_blocks=num_blocks,
                 preemptions=sum(s.num_preemptions for s in seqs),
                 max_batch=max(st.num_seqs for st in engine.stats),
+                graph_steps=engine.num_graph_steps, eager_steps=engine.num_eager_steps,
                 ttft_p50=pct(ttft, 50), ttft_p99=pct(ttft, 99), tpot_p50=pct(tpot, 50), tpot_p99=pct(tpot, 99),
                 out_tokens=sum(len(s.output_ids) for s in seqs))
 
@@ -103,6 +118,10 @@ if __name__ == "__main__":
     ap.add_argument("--kv-fraction", type=float, default=0.8, help="share of free GPU memory for KV blocks")
     ap.add_argument("--vllm-gpu-util", type=float, default=0.75, help="lower on a GPU that also drives a display")
     ap.add_argument("--enforce-eager", action="store_true")
+    ap.add_argument("--quant", choices=["none", "w4a16"], default="none")
+    ap.add_argument("--quant-backend", choices=["triton", "ref"], default=None)
+    ap.add_argument("--w4a16-tuned", default=None)
+    ap.add_argument("--group-size", type=int, default=128)
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
     res = run_minserve(args) if args.engine == "minserve" else run_vllm(args)

@@ -236,7 +236,18 @@ class CausalLM(nn.Module):
     def from_pretrained(cls, name_or_path: str, dtype=torch.float16, device="cpu") -> "CausalLM":
         from transformers import AutoModelForCausalLM
 
-        hf = AutoModelForCausalLM.from_pretrained(name_or_path, dtype=dtype)
-        model = cls.from_hf_model(hf).to(device)
-        del hf
-        return model
+        hf = AutoModelForCausalLM.from_pretrained(name_or_path, dtype=dtype, low_cpu_mem_usage=True)
+        cfg = ModelConfig.from_hf(hf.config)
+        with torch.device("meta"):
+            model = cls(cfg)
+        state = {k: v for k, v in hf.state_dict().items() if "rotary_emb" not in k}
+        if cfg.tie_word_embeddings:
+            state.pop("lm_head.weight", None)
+        missing, unexpected = model.load_state_dict(state, strict=False, assign=True)
+        missing = [m for m in missing if not (cfg.tie_word_embeddings and m == "lm_head.weight")]
+        if missing or unexpected:
+            raise RuntimeError(f"weight mismatch: missing={missing} unexpected={unexpected}")
+        if cfg.tie_word_embeddings:
+            model.lm_head.weight = model.model.embed_tokens.weight
+        del hf, state
+        return model.to(device).eval()

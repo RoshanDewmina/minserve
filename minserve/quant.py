@@ -1,7 +1,9 @@
-"""4-bit weight-only quantization: the reference for KERNEL_INTERFACE.md.
+"""4-bit weight-only quantization: reference format and Triton kernel integration (KERNEL_INTERFACE.md).
 
-Everything here is slow on purpose. It defines the packed format; the Triton kernel in
-/mnt/project-files/triton-kernel/ must match `quant_linear_ref` exactly on the same inputs.
+Reference path (`backend="ref"`) defines the packed format and is slow on purpose.
+Triton path (`backend="triton"`) calls `w4a16-triton-kernel` (`triton_kernel.configs.quant_linear_auto`
+when available, picking tuned or heuristic configs across both tensor-core `quant_linear` and
+decode `quant_linear_gemv`, with fallback to `triton_kernel.quant_linear`).
 
 Why weight-only 4-bit? In decode, each step reads every weight once to multiply it by a handful of
 activations. Time is dominated by bytes moved, not flops. Storing weights in 4 bits instead of 16
@@ -9,8 +11,17 @@ moves 4x fewer bytes, so a good kernel can be up to ~4x faster on the weight-rea
 activations stay fp16, so accuracy loss comes only from rounding the weights.
 """
 
+from __future__ import annotations
+
+import gc
+import os
+import sys
+from pathlib import Path
+
 import torch
 from torch import nn
+
+QUANT_BACKENDS = ("ref", "triton")
 
 
 def quantize_weight(weight: torch.Tensor, group_size: int = 128):
@@ -62,35 +73,165 @@ def quant_linear_ref(x, qweight, scales, qzeros, group_size: int = 128, bias=Non
     return y.to(x.dtype)
 
 
+def _import_triton_kernel():
+    """Import `triton_kernel`, falling back to W4A16_KERNEL_DIR or sibling `w4a16-triton-kernel`."""
+    try:
+        import triton_kernel  # type: ignore
+        return triton_kernel
+    except ImportError:
+        candidates: list[Path] = []
+        env_dir = os.environ.get("W4A16_KERNEL_DIR")
+        if env_dir:
+            candidates.append(Path(env_dir))
+        candidates.append(Path(__file__).resolve().parents[2] / "w4a16-triton-kernel")
+        for cand in candidates:
+            if (cand / "triton_kernel" / "__init__.py").is_file():
+                s = str(cand)
+                if s not in sys.path:
+                    sys.path.insert(0, s)
+                import triton_kernel  # type: ignore
+                return triton_kernel
+        raise ImportError(
+            "triton_kernel not found; install w4a16-triton-kernel, add it to PYTHONPATH, "
+            "or set W4A16_KERNEL_DIR"
+        ) from None
+
+
+def _resolve_triton_fn(tuned_table: str | dict | None = None):
+    """Return (fn, uses_auto, loaded_table) for the W4A16 Triton backend."""
+    _import_triton_kernel()
+    try:
+        from triton_kernel.configs import load_table, quant_linear_auto  # type: ignore
+    except ImportError:
+        from triton_kernel import quant_linear  # type: ignore
+        if tuned_table is not None:
+            raise RuntimeError("installed triton_kernel does not support tuned tables (missing triton_kernel.configs)")
+        return quant_linear, False, None
+    # Validate explicit path (or W4A16_TUNED env var) eagerly so a bad path fails at startup.
+    loaded = load_table(tuned_table)
+    return quant_linear_auto, True, loaded
+
+
 class QuantLinear(nn.Module):
     """Drop-in for nn.Linear holding 4-bit weights. `backend` picks the matmul implementation."""
 
-    def __init__(self, linear: nn.Linear, group_size: int = 128, backend: str = "ref"):
+    def __init__(
+        self,
+        linear: nn.Linear,
+        group_size: int = 128,
+        backend: str = "ref",
+        tuned_table: str | dict | None = None,
+        allow_split_k: bool = True,
+    ):
         super().__init__()
+        if backend not in QUANT_BACKENDS:
+            raise ValueError(f"unsupported quant backend {backend!r}; expected one of {QUANT_BACKENDS}")
         qweight, scales, qzeros = quantize_weight(linear.weight.data, group_size)
         self.register_buffer("qweight", qweight)
         self.register_buffer("scales", scales)
         self.register_buffer("qzeros", qzeros)
         self.register_buffer("bias", None if linear.bias is None else linear.bias.data.clone())
         self.group_size, self.out_features = group_size, linear.out_features
+        self.backend = backend
+        self._allow_split_k = allow_split_k
+        self._tuned_table = None
+        self._uses_auto = False
         if backend == "triton":
-            from triton_kernel import quant_linear  # provided by the kernel project
-            self._fn = quant_linear
+            fn, uses_auto, loaded = _resolve_triton_fn(tuned_table)
+            self._fn = fn
+            self._uses_auto = uses_auto
+            self._tuned_table = loaded
         else:
             self._fn = quant_linear_ref
 
     def forward(self, x):
         shape = x.shape
-        y = self._fn(x.reshape(-1, shape[-1]), self.qweight, self.scales, self.qzeros, self.group_size, self.bias)
+        x_2d = x.reshape(-1, shape[-1]).contiguous()
+        if self._uses_auto:
+            y = self._fn(
+                x_2d, self.qweight, self.scales, self.qzeros, self.group_size, self.bias,
+                table=self._tuned_table, allow_split_k=self._allow_split_k,
+            )
+        else:
+            y = self._fn(x_2d, self.qweight, self.scales, self.qzeros, self.group_size, self.bias)
         return y.view(*shape[:-1], self.out_features)
 
 
-def quantize_model(model: nn.Module, group_size: int = 128, backend: str = "ref") -> nn.Module:
-    """Swap every linear inside the decoder layers for QuantLinear. Embeddings and lm_head stay fp16
-    (standard practice: they are sensitive to rounding and lm_head is shared with embeddings in small models)."""
+def quantize_model(
+    model: nn.Module,
+    group_size: int = 128,
+    backend: str = "ref",
+    device: str | torch.device | None = None,
+    tuned_table: str | dict | None = None,
+    allow_split_k: bool = True,
+) -> nn.Module:
+    """Swap every linear inside the decoder layers for QuantLinear layer-by-layer.
+
+    Embeddings and lm_head stay fp16 (sensitive to rounding, and lm_head is tied with embeddings
+    in small models). When `device` is given (e.g. "cuda"), each quantized layer is moved to
+    `device` immediately and its fp16 weight is freed before the next layer is quantized, so
+    7B models quantize on CPU and fit cleanly on a 12 GB GPU without ever putting fp16 weights
+    on the GPU.
+    """
+    if backend not in QUANT_BACKENDS:
+        raise ValueError(f"unsupported quant backend {backend!r}; expected one of {QUANT_BACKENDS}")
+    loaded_table = None
+    if backend == "triton":
+        _, _, loaded_table = _resolve_triton_fn(tuned_table)
+
     for layer in model.model.layers:
         for parent in (layer.self_attn, layer.mlp):
             for name, child in list(parent.named_children()):
                 if isinstance(child, nn.Linear):
-                    setattr(parent, name, QuantLinear(child, group_size, backend))
+                    q_lin = QuantLinear(
+                        child, group_size=group_size, backend=backend,
+                        tuned_table=loaded_table, allow_split_k=allow_split_k,
+                    )
+                    if device is not None:
+                        q_lin = q_lin.to(device)
+                    setattr(parent, name, q_lin)
+                    del child
+        if device is not None:
+            layer.input_layernorm.to(device)
+            layer.post_attention_layernorm.to(device)
+
+    if device is not None:
+        model.model.embed_tokens.to(device)
+        model.model.norm.to(device)
+        model.lm_head.to(device)
+        if getattr(model, "cfg", None) is not None and model.cfg.tie_word_embeddings:
+            model.lm_head.weight = model.model.embed_tokens.weight
+
     return model
+
+
+def load_quantized_model(
+    name_or_path: str,
+    dtype: torch.dtype = torch.float16,
+    device: str | torch.device = "cpu",
+    group_size: int = 128,
+    backend: str = "triton",
+    tuned_table: str | dict | None = None,
+    allow_split_k: bool = True,
+):
+    """Load a Hugging Face model on CPU, quantize decoder linears layer-by-layer, and move to `device`.
+
+    Peak GPU memory never exceeds the quantized model size (critical for 7B on a 12 GB GPU).
+    """
+    from .model import CausalLM
+
+    # Validate backend / tuned table before spending time loading multi-GB checkpoints.
+    if backend not in QUANT_BACKENDS:
+        raise ValueError(f"unsupported quant backend {backend!r}; expected one of {QUANT_BACKENDS}")
+    if backend == "triton":
+        _resolve_triton_fn(tuned_table)
+
+    model = CausalLM.from_pretrained(name_or_path, dtype=dtype, device="cpu")
+    quantize_model(
+        model, group_size=group_size, backend=backend, device=device,
+        tuned_table=tuned_table, allow_split_k=allow_split_k,
+    )
+    gc.collect()
+    if torch.device(device).type == "cuda":
+        torch.cuda.empty_cache()
+    return model.eval()
