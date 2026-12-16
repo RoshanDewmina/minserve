@@ -1,7 +1,9 @@
 """M1: the paged KV cache's tensors, and attention that reads through block tables.
 
-Physical layout per layer: k_cache[layer] has shape [num_blocks, block_size, Hkv, D]. Viewed flat it
-is [num_blocks * block_size] "slots"; slot s = block * block_size + offset. For a token of some
+Physical layout per layer: k_cache[layer] has shape [num_blocks + 1, block_size, Hkv, D]. Viewed
+flat it is [(num_blocks + 1) * block_size] "slots"; slot s = block * block_size + offset. Block
+`num_blocks` is a dedicated scratch block reserved for padded dummy tokens during CUDA graph
+decode so dummy writes can never corrupt any real sequence's KV blocks. For a token of some
 sequence at position p:
 
     block  = block_table[p // block_size]
@@ -11,7 +13,7 @@ sequence at position p:
 Writing the new tokens is one scatter into those slots (the "slot mapping"). Reading a sequence's
 context is a gather of its slots in position order. vLLM's PagedAttention kernel does the gather
 inside the attention kernel so the context is never copied; here we copy it with indexing because
-it is easy to read and check. That copy is the main reason this backend is slow on a GPU.
+it is easy to read and check. That copy is the main reason the ref backend is slow on a GPU.
 """
 
 from dataclasses import dataclass
@@ -38,11 +40,21 @@ class PagedKVCache:
         attention), "triton" (kernels/paged_attention.py, reads blocks in place, no gather)."""
         assert attn_backend in BACKENDS, attn_backend
         self.attn_backend = attn_backend
-        shape = (num_layers, num_blocks * block_size, num_kv_heads, head_dim)  # stored flat by slot
-        self.k = torch.zeros(shape, dtype=dtype, device=device)
-        self.v = torch.zeros(shape, dtype=dtype, device=device)
+        self.num_blocks = num_blocks
         self.block_size = block_size
         self.device = device
+        # Reserve one extra physical block (index == num_blocks) as a scratch sink for padded dummy
+        # tokens in CUDA-graph decode. BlockManager only allocates blocks 0 .. num_blocks - 1.
+        self.scratch_block = num_blocks
+        self.scratch_slot = num_blocks * block_size
+        shape = (num_layers, (num_blocks + 1) * block_size, num_kv_heads, head_dim)
+        self.k = torch.zeros(shape, dtype=dtype, device=device)
+        self.v = torch.zeros(shape, dtype=dtype, device=device)
+        self._decode_mode = False
+        self.slices: list[SeqSlice] = []
+        self.slot_mapping: torch.Tensor | None = None
+        self.positions: torch.Tensor | None = None
+        self.context_lens: torch.Tensor | None = None
 
     @staticmethod
     def bytes_per_block(num_layers, block_size, num_kv_heads, head_dim, dtype) -> int:
@@ -58,8 +70,9 @@ class PagedKVCache:
     def begin_forward(self, batch: list[tuple[list[int], int, int]], positions: torch.Tensor) -> None:
         """batch: per sequence (block_table, num_computed, total_len), in the same order as the
         tokens were concatenated. The sequence computes positions num_computed .. total_len-1."""
+        self._decode_mode = False
         self.positions = positions
-        self.slices: list[SeqSlice] = []
+        self.slices = []
         write_slots = []
         row = 0
         for block_table, start, end in batch:
@@ -81,10 +94,41 @@ class PagedKVCache:
             ).to(device=self.device, dtype=torch.int32)
             self.q_pos = positions.to(torch.int32)
 
+    def begin_decode(
+        self,
+        slot_mapping: torch.Tensor,
+        block_tables: torch.Tensor,
+        context_lens: torch.Tensor,
+    ) -> None:
+        """CUDA-graph-safe decode setup: binds pre-allocated static tensors with no allocations,
+        no host syncs, and no Python loops."""
+        self._decode_mode = True
+        self.slot_mapping = slot_mapping
+        self.block_tables = block_tables
+        self.context_lens = context_lens
+
     def attend(self, layer: int, q, k, v):
         # 1. write all new tokens of all sequences in one scatter
         self.k[layer].index_copy_(0, self.slot_mapping, k)
         self.v[layer].index_copy_(0, self.slot_mapping, v)
+        if self._decode_mode:
+            if self.attn_backend == "triton":
+                from .kernels.paged_attention import paged_attention_decode
+
+                return paged_attention_decode(
+                    q, self.k[layer], self.v[layer], self.block_tables, self.context_lens, self.block_size
+                )
+            attn = attention_sdpa if self.attn_backend == "sdpa" else attention_ref
+            out = torch.zeros_like(q)
+            ctx_lens = self.context_lens.tolist()
+            bt_list = self.block_tables.tolist()
+            for i, ctx_len in enumerate(ctx_lens):
+                if ctx_len <= 0:
+                    continue
+                slots = self.slots_for(bt_list[i], 0, ctx_len)
+                pos_i = torch.tensor([ctx_len - 1], device=self.device)
+                out[i : i + 1] = attn(q[i : i + 1], self.k[layer, slots], self.v[layer, slots], pos_i)
+            return out
         if self.attn_backend == "triton":
             from .kernels.paged_attention import paged_attention
 
@@ -101,4 +145,5 @@ class PagedKVCache:
         return out
 
     def end_forward(self) -> None:
-        self.slices, self.slot_mapping, self.positions = [], None, None
+        self._decode_mode = False
+        self.slices, self.slot_mapping, self.positions, self.context_lens = [], None, None, None

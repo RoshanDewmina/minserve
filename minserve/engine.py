@@ -4,7 +4,10 @@
         out = scheduler.schedule()           # who runs this step, how many tokens each
         ids, positions = concat(new tokens)  # one row of T tokens, no padding
         hidden = model(ids, positions, cache)
-        for each seq: sample from the hidden state of its LAST new token
+        sample_batch(last-token logits)      # vectorized sampling, one transfer per step
+
+Decode-only steps on CUDA with the Triton paged-attention backend can replay captured CUDA graphs
+at fixed padded batch sizes unless `enforce_eager=True`.
 """
 
 from __future__ import annotations
@@ -15,9 +18,10 @@ from dataclasses import dataclass
 import torch
 
 from .block_manager import BlockManager
+from .cuda_graph import CUDAGraphRunner
 from .model import CausalLM
 from .paged import PagedKVCache
-from .sampling import SamplingParams, sample
+from .sampling import SamplingParams, sample_batch
 from .scheduler import Scheduler, SchedulerConfig
 from .sequence import Sequence, Status
 
@@ -48,6 +52,8 @@ class LLMEngine:
         scheduler_config: SchedulerConfig | None = None,
         eos_token_id: int | None = None,
         attn_backend: str = "ref",
+        enforce_eager: bool = False,
+        graph_batch_sizes: list[int] | None = None,
     ):
         cfg = model.cfg
         self.model = model
@@ -57,8 +63,25 @@ class LLMEngine:
         self.cache = PagedKVCache(cfg.num_layers, num_blocks, block_size, cfg.num_kv_heads, cfg.head_dim, dtype, self.device, attn_backend)
         self.scheduler = Scheduler(scheduler_config or SchedulerConfig(), self.block_manager)
         self.eos_token_id = eos_token_id
+        self.enforce_eager = enforce_eager
         self.seqs: dict[int, Sequence] = {}
         self.stats: list[StepStats] = []
+        self.num_graph_steps = 0
+        self.num_eager_steps = 0
+        self.graph_runner: CUDAGraphRunner | None = None
+        if not enforce_eager and self.device.type == "cuda" and attn_backend == "triton":
+            self.graph_runner = CUDAGraphRunner(
+                self.model, self.cache, self.scheduler.cfg.max_num_seqs, batch_sizes=graph_batch_sizes
+            )
+
+    @property
+    def use_cuda_graph(self) -> bool:
+        return self.graph_runner is not None
+
+    def capture_graphs(self) -> None:
+        """Pre-capture CUDA graphs for all decode batch sizes (no-op when eager or non-CUDA)."""
+        if self.graph_runner is not None:
+            self.graph_runner.capture_all()
 
     @staticmethod
     def num_blocks_for_memory(model: CausalLM, kv_cache_bytes: int, block_size: int = 16) -> int:
@@ -92,18 +115,9 @@ class LLMEngine:
     def has_unfinished(self) -> bool:
         return self.scheduler.has_work()
 
-    def step(self) -> list[StepEvent]:
-        out = self.scheduler.schedule()
-        self.stats.append(StepStats(
-            len(out.seqs), out.num_prefill_tokens, out.num_decode_tokens, len(out.preempted),
-            self.block_manager.num_blocks - self.block_manager.num_free,
-        ))
-        if not out.seqs:
-            return []
-
-        # Build the flattened batch: each sequence contributes the tokens it has not computed yet.
+    def _forward_eager(self, seqs: list[Sequence]) -> torch.Tensor:
         ids, positions, meta, last_rows = [], [], [], []
-        for seq in out.seqs:
+        for seq in seqs:
             start, end = seq.num_computed, len(seq)
             ids.extend(seq.tokens[start:end])
             positions.extend(range(start, end))
@@ -115,13 +129,31 @@ class LLMEngine:
         self.cache.begin_forward(meta, pos_t)
         hidden = self.model(ids_t, pos_t, self.cache)
         self.cache.end_forward()
-        logits = self.model.compute_logits(hidden[last_rows])  # [num_seqs, vocab]
+        return self.model.compute_logits(hidden[last_rows])  # [num_seqs, vocab]
 
+    def step(self) -> list[StepEvent]:
+        out = self.scheduler.schedule()
+        self.stats.append(StepStats(
+            len(out.seqs), out.num_prefill_tokens, out.num_decode_tokens, len(out.preempted),
+            self.block_manager.num_blocks - self.block_manager.num_free,
+        ))
+        if not out.seqs:
+            return []
+
+        is_decode_only = out.num_prefill_tokens == 0 and out.num_decode_tokens == len(out.seqs)
+        graph_size = self.graph_runner.can_run(out.seqs) if (self.graph_runner is not None and is_decode_only) else None
+        if graph_size is not None:
+            logits = self.graph_runner.replay(out.seqs, graph_size)
+            self.num_graph_steps += 1
+        else:
+            logits = self._forward_eager(out.seqs)
+            self.num_eager_steps += 1
+
+        tokens = sample_batch(logits, [s.params for s in out.seqs], [s.generator for s in out.seqs])
         now = time.perf_counter()
         events = []
-        for seq, row in zip(out.seqs, logits):
+        for seq, token in zip(out.seqs, tokens):
             seq.num_computed = len(seq)  # everything up to here now has K/V in the cache
-            token = sample(row, seq.params, seq.generator)
             seq.output_ids.append(token)
             if seq.first_token_time is None:
                 seq.first_token_time = now
