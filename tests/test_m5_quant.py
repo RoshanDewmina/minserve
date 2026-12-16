@@ -55,26 +55,25 @@ def test_quantize_model_layer_by_layer_preserves_structure_and_tying(kind, tie):
 
 
 def test_quantize_model_triton_matches_ref_on_cpu_interpreter():
-    """Verify minserve/quant.py integrates cleanly with w4a16-triton-kernel (auto config dispatch)."""
-    from minserve.quant import _import_triton_kernel
-
+    import os
     try:
-        _import_triton_kernel()
+        import triton_kernel  # noqa: F401
     except ImportError:
-        pytest.skip("w4a16-triton-kernel sibling repo not available")
-
+        pytest.skip("w4a16-triton-kernel not importable")
+    use_cuda = torch.cuda.is_available() and os.environ.get("TRITON_INTERPRET") != "1"
+    if not use_cuda and os.environ.get("TRITON_INTERPRET") != "1":
+        pytest.skip("Triton needs CUDA or TRITON_INTERPRET=1")
+    dev = torch.device("cuda" if use_cuda else "cpu")
     base = _make_quantizable_model(kind="qwen2", tie=True, dtype=torch.float16)
-    m_ref = quantize_model(copy.deepcopy(base), group_size=128, backend="ref")
-    m_triton = quantize_model(copy.deepcopy(base), group_size=128, backend="triton")
+    m_ref = quantize_model(copy.deepcopy(base), group_size=128, backend="ref", device=dev)
+    m_triton = quantize_model(copy.deepcopy(base), group_size=128, backend="triton", device=dev)
 
-    # Test single QuantLinear parity on both small M (decode) and medium M (prefill)
     torch.manual_seed(3)
-    x = torch.randn(4, 128, dtype=torch.float16)
+    x = torch.randn(4, 128, dtype=torch.float16, device=dev)
     y_ref = m_ref.model.layers[0].self_attn.q_proj(x)
     y_tri = m_triton.model.layers[0].self_attn.q_proj(x)
     assert y_tri.dtype == torch.float16
     torch.testing.assert_close(y_tri.float(), y_ref.float(), atol=5e-2, rtol=5e-2)
-
 
 def test_load_quantized_model_loads_on_cpu_before_quantizing(monkeypatch):
     """Critical for 7B on 12 GB GPU: from_pretrained must always receive device=cpu."""

@@ -198,7 +198,13 @@ def test_paged_attention_decode_kernel_handles_dummy_rows_without_nan():
 
 @pytest.mark.parametrize("backend", ["ref", "sdpa", "triton"])
 def test_padded_decode_matches_eager_and_preserves_real_kv_blocks(models, backend):
-    _, model = models
+    import copy, os
+    _, base_model = models
+    use_cuda = backend == "triton" and torch.cuda.is_available() and os.environ.get("TRITON_INTERPRET") != "1"
+    if backend == "triton" and not use_cuda and os.environ.get("TRITON_INTERPRET") != "1":
+        pytest.skip("Triton needs CUDA or TRITON_INTERPRET=1")
+    dev = torch.device("cuda" if use_cuda else "cpu")
+    model = copy.deepcopy(base_model).to(dev)
     cfg = model.cfg
     block_size, num_blocks = 4, 16
 
@@ -209,14 +215,14 @@ def test_padded_decode_matches_eager_and_preserves_real_kv_blocks(models, backen
     s1.block_table = [5]
 
     def prefill_into(cache):
-        ids = torch.tensor(s0.tokens[:4] + s1.tokens[:2], dtype=torch.long)
-        pos = torch.tensor([0, 1, 2, 3, 0, 1], dtype=torch.long)
+        ids = torch.tensor(s0.tokens[:4] + s1.tokens[:2], dtype=torch.long, device=dev)
+        pos = torch.tensor([0, 1, 2, 3, 0, 1], dtype=torch.long, device=dev)
         cache.begin_forward([(s0.block_table, 0, 4), (s1.block_table, 0, 2)], pos)
         model(ids, pos, cache)
         cache.end_forward()
 
-    cache_eager = PagedKVCache(cfg.num_layers, num_blocks, block_size, cfg.num_kv_heads, cfg.head_dim, torch.float32, "cpu", backend)
-    cache_pad = PagedKVCache(cfg.num_layers, num_blocks, block_size, cfg.num_kv_heads, cfg.head_dim, torch.float32, "cpu", backend)
+    cache_eager = PagedKVCache(cfg.num_layers, num_blocks, block_size, cfg.num_kv_heads, cfg.head_dim, torch.float32, dev, backend)
+    cache_pad = PagedKVCache(cfg.num_layers, num_blocks, block_size, cfg.num_kv_heads, cfg.head_dim, torch.float32, dev, backend)
     prefill_into(cache_eager)
     prefill_into(cache_pad)
 
@@ -229,8 +235,8 @@ def test_padded_decode_matches_eager_and_preserves_real_kv_blocks(models, backen
     v_before = cache_pad.v[:, :real_slots].clone()
 
     # Eager decode for the 2 real sequences.
-    ids_e = torch.tensor([s0.tokens[4], s1.tokens[2]], dtype=torch.long)
-    pos_e = torch.tensor([4, 2], dtype=torch.long)
+    ids_e = torch.tensor([s0.tokens[4], s1.tokens[2]], dtype=torch.long, device=dev)
+    pos_e = torch.tensor([4, 2], dtype=torch.long, device=dev)
     cache_eager.begin_forward([(s0.block_table, 4, 5), (s1.block_table, 2, 3)], pos_e)
     logits_eager = model.compute_logits(model(ids_e, pos_e, cache_eager))
     cache_eager.end_forward()
@@ -240,6 +246,7 @@ def test_padded_decode_matches_eager_and_preserves_real_kv_blocks(models, backen
         [s0, s1], padded_batch_size=4, block_size=block_size,
         scratch_block=cache_pad.scratch_block, scratch_slot=cache_pad.scratch_slot, max_blocks=4,
     )
+    ids_p, pos_p, slots_p, bt_p, ctx_p = (t.to(dev) for t in (ids_p, pos_p, slots_p, bt_p, ctx_p))
     cache_pad.begin_decode(slots_p, bt_p, ctx_p)
     logits_pad = model.compute_logits(model(ids_p, pos_p, cache_pad))
     cache_pad.end_forward()
