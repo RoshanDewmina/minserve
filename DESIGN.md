@@ -4,7 +4,7 @@ A small LLM inference server, written from scratch in Python/PyTorch, with a pag
 continuous batching, measured against vLLM on one GPU. The goal is not to beat vLLM. The goal is to
 build each piece vLLM is built from, measure what each piece buys, and be able to explain every line.
 
-Status (2026-12-13): M0 to M3 done and tested on CPU. M4 started: SDPA and Triton paged-attention backends written and tested on CPU (Triton via its interpreter); speed not measured yet. 68 tests on CPU; with a GPU, 15 more run the engine and kernels on it against the CPU reference. `tools/mutation_check.py` plants 29 known bugs; the tests catch 28 (the 29th cannot change behaviour).
+Status (2026-12-15): M0 through M5 complete and measured on an RTX 5070 (12 GB) — Triton paged attention, batched GPU sampling, decode CUDA graphs, W4A16 Triton integration (Qwen2.5-1.5B + 7B), and full online/offline benchmarks vs vLLM 0.35.0. 106 tests passing (17 GPU tests); `tools/mutation_check.py` catches 28/29 planted bugs (the 29th is equivalent). See `README.md` for full numbers.
 
 ## 1. Architecture
 
